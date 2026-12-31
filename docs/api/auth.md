@@ -51,12 +51,12 @@ The MAC is computed with the secret over everything before the last dot,
 `{"exp":1100,"principal":"kids"}` it is
 `c018d8286addc70d3deccf591d6b01b522af3de644dadf2701ce9e675e8cfb83`.
 
-| field       |                                                                                                    |
-| ----------- | -------------------------------------------------------------------------------------------------- |
-| `exp`       | Unix seconds, at most 300 ahead. An assertion can be replayed until then                           |
-| `principal` | Name of the principal whose grants, limits and budget apply                                        |
-| `subject`   | Optional. The person or device, recorded on the usage row (`?group_by=subject`)                    |
-| `origin`    | Optional. `https://host` the client was calling; see below                                         |
+| field       |                                                                                                     |
+| ----------- | --------------------------------------------------------------------------------------------------- |
+| `exp`       | Unix seconds, at most 300 ahead. An assertion can be replayed until then                            |
+| `principal` | Name of the principal whose grants, limits and budget apply                                         |
+| `subject`   | Optional. The person or device, recorded on the usage row (`?group_by=subject`)                     |
+| `origin`    | Optional. `https://host` the client was calling; see below                                          |
 | `models`    | Optional, with `origin`. Models the caller may name, exact or ending in `*`. Absent means any model |
 
 An invalid header is a 401, even beside a valid API key, and so is one sent
@@ -77,6 +77,33 @@ the tag `intercepted`. Things to know:
   have `usage_reported = false` and do not count towards a token budget.
 - Request bodies are read whole, so `--max-body-mb` applies to uploads too.
 - WebSocket upgrades are not carried.
+
+### Signing people in
+
+The same secret lets the front sign its own people in to the admin API and the
+management UI, with a second header in the same format:
+
+```
+x-fastllm-admin: v1.<hex of the JSON below>.<hex HMAC-SHA256>
+```
+
+| field  |                                                                     |
+| ------ | ------------------------------------------------------------------- |
+| `exp`  | As above                                                            |
+| `user` | Name shown in the UI, and in the audit log "(via trusted front)"    |
+| `role` | `viewer` reads everything and changes nothing; `operator` does both |
+
+It wins over a session cookie or a key on the same request. Nobody needs an
+account here. Neither header is accepted in place of the other. The front must
+remove both from what clients send, and must protect its own pages against
+cross-site requests, because it adds the header to whatever a browser sends it.
+
+To show the UI inside the front's own pages, serve this port under any path that
+ends in a slash and open `<path>/?embed=usage,overview`. `embed` names the
+screens to offer and removes the brand, the sign-in form and the log-out button.
+It is presentation only; the role decides what somebody may do. Responses carry
+`frame-ancestors 'none'`, which the front has to replace with its own origin if
+it uses a frame.
 
 ## Management UI
 

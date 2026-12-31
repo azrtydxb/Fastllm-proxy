@@ -38,6 +38,7 @@ flowchart TB
 | A human using the admin UI                   | password → session cookie | Argon2id              |
 | A proxy replica talking to its control plane | `--proxy-token`           | constant-time compare |
 | A client vouched for by a trusted front      | signed `x-fastllm-caller` | HMAC-SHA256           |
+| A person signed in by a trusted front        | signed `x-fastllm-admin`  | HMAC-SHA256           |
 
 **Keys hash with SHA-256, passwords with Argon2id, and that difference is
 deliberate.** An API key is high-entropy random, so the only attack is
@@ -104,8 +105,9 @@ can hand over a request it intercepted on its way to a provider, naming that
 provider's origin. The client's credential then goes to exactly that origin,
 which is where the client was sending it, and there is no routing or failover
 on that path that could take it elsewhere (`src/proxy/intercept.rs`,
-`tests/trusted_caller.rs`). Whoever holds the secret can act as any principal
-and have the gateway call any https origin, so treat it like the proxy token.
+`tests/trusted_caller.rs`). Whoever holds the secret can act as any principal,
+have the gateway call any https origin, and sign in to the admin API as an
+operator, so treat it like the proxy token.
 
 `upstream_api_key` is the one secret that cannot be reduced to a hash — the
 proxy has to present it to the backend as a bearer token — so it is encrypted

@@ -70,7 +70,7 @@ export function Login({ onLoggedIn, error: outerError }) {
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
           <img
-            src="/logo.webp"
+            src="./logo.webp"
             alt="FastLLM Proxy"
             // The artwork is opaque and rectangular, and its backdrop is
             // near-black against the page's #0b0c0e -- so what made it sit on

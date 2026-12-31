@@ -661,6 +661,9 @@ fn webhook_sender(
 fn deployment_facts(cli: &Cli, role: &str) -> fastllm_proxy::control::api::Deployment {
     fastllm_proxy::control::api::Deployment {
         role: role.to_string(),
+        // Length already checked: both roles that get here call
+        // `trusted_caller_secret` first.
+        trusted_caller_secret: cli.trusted_caller_secret.clone().filter(|s| !s.is_empty()),
         // Parsed here rather than inside the guard so startup is where a bad
         // entry warns (the guard itself stays a pure function of its input).
         ssrf_accept: fastllm_proxy::security::parse_allow(
@@ -1023,6 +1026,8 @@ fn trusted_caller_secret(cli: &Cli) -> Result<Option<String>> {
 async fn run_control(cli: Cli) -> Result<()> {
     #[cfg(feature = "control")]
     {
+        // Refused here too: on the admin API it signs people in.
+        trusted_caller_secret(&cli)?;
         // Loaded before the database connection: `--role control` always
         // reads (and, via the admin API, never writes) `upstream_api_key`,
         // so it needs the key exactly as unconditionally as `import` does.

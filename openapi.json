@@ -2324,6 +2324,58 @@
         ]
       }
     },
+    "/admin/settings": {
+      "get": {
+        "summary": "Which settings document is in force",
+        "description": "The SHA-256 of the bytes last applied and when. Never the document: it holds credentials.",
+        "operationId": "get_admin_settings",
+        "tags": ["admin"],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "No session, or a bad proxy token"
+          },
+          "403": {
+            "description": "Authenticated, but the principal lacks the required permission"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      },
+      "put": {
+        "summary": "Make the configuration one document",
+        "description": "Providers, models and callers, applied in one transaction. Deletes what an earlier document made and this one leaves out; never touches anything made by hand.",
+        "operationId": "put_admin_settings",
+        "tags": ["admin"],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "The document contradicts itself"
+          },
+          "401": {
+            "description": "No session, or a bad proxy token"
+          },
+          "403": {
+            "description": "Authenticated, but the principal lacks the required permission"
+          },
+          "409": {
+            "description": "A name is taken by something made by hand"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      }
+    },
     "/admin/snapshot/rebuild": {
       "post": {
         "summary": "Rebuild and republish the snapshot now",

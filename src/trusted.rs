@@ -57,11 +57,60 @@ pub struct Assertion {
     pub models: Option<Vec<String>>,
 }
 
-/// Check a header value and return what it asserts.
+/// The admin API's counterpart: a person the front signed in.
+///
+/// A header of its own rather than another field above. Neither payload parses
+/// as the other, since each has a required field the other refuses, so an
+/// assertion captured on the way to a model cannot be replayed to change the
+/// configuration.
+pub const ADMIN_HEADER: &str = "x-fastllm-admin";
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminAssertion {
+    pub exp: i64,
+    /// Name shown in the UI and written to the audit log.
+    pub user: String,
+    pub role: AdminRole,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AdminRole {
+    /// Every read, no change.
+    Viewer,
+    /// Everything.
+    Operator,
+}
+
+/// Check a caller header's value and return what it asserts.
 ///
 /// The error says why for the log and the caller's 401; none of them helps
 /// somebody without the secret.
 pub fn verify(secret: &str, value: &str, now: i64) -> Result<Assertion, &'static str> {
+    let a: Assertion = open(secret, value)?;
+    check_lifetime(a.exp, now)?;
+    Ok(a)
+}
+
+/// [`verify`] for [`ADMIN_HEADER`].
+pub fn verify_admin(secret: &str, value: &str, now: i64) -> Result<AdminAssertion, &'static str> {
+    let a: AdminAssertion = open(secret, value)?;
+    check_lifetime(a.exp, now)?;
+    Ok(a)
+}
+
+fn check_lifetime(exp: i64, now: i64) -> Result<(), &'static str> {
+    if exp <= now {
+        return Err("expired");
+    }
+    if exp > now + MAX_LIFETIME_SECONDS {
+        return Err("lifetime too long");
+    }
+    Ok(())
+}
+
+fn open<T: serde::de::DeserializeOwned>(secret: &str, value: &str) -> Result<T, &'static str> {
     let (signed, mac) = value.rsplit_once('.').ok_or("malformed")?;
     let payload = signed.strip_prefix("v1.").ok_or("unknown version")?;
     // The MAC before anything else: nothing unauthenticated is parsed.
@@ -71,14 +120,7 @@ pub fn verify(secret: &str, value: &str, now: i64) -> Result<Assertion, &'static
         return Err("bad signature");
     }
     let json = hex::decode(payload).map_err(|_| "malformed")?;
-    let a: Assertion = serde_json::from_slice(&json).map_err(|_| "malformed or unknown field")?;
-    if a.exp <= now {
-        return Err("expired");
-    }
-    if a.exp > now + MAX_LIFETIME_SECONDS {
-        return Err("lifetime too long");
-    }
-    Ok(a)
+    serde_json::from_slice(&json).map_err(|_| "malformed or unknown field")
 }
 
 /// Build a header value. The proxy never does this itself; it is here so the
@@ -143,6 +185,20 @@ mod tests {
         // A restriction this version does not know is not ignored.
         let newer = assert_caller(SECRET, r#"{"exp":1100,"principal":"k","mask":true}"#);
         assert!(verify(SECRET, &newer, 1000).is_err());
+    }
+
+    #[test]
+    fn a_caller_and_a_person_cannot_stand_in_for_each_other() {
+        let person = assert_caller(SECRET, r#"{"exp":1100,"user":"ann","role":"viewer"}"#);
+        let a = verify_admin(SECRET, &person, 1000).unwrap();
+        assert_eq!((a.user.as_str(), a.role), ("ann", AdminRole::Viewer));
+        assert!(verify_admin(SECRET, &person, 1100).is_err());
+        assert!(verify(SECRET, &person, 1000).is_err());
+
+        let caller = assert_caller(SECRET, r#"{"exp":1100,"principal":"kids"}"#);
+        assert!(verify_admin(SECRET, &caller, 1000).is_err());
+        let root = assert_caller(SECRET, r#"{"exp":1100,"user":"ann","role":"root"}"#);
+        assert!(verify_admin(SECRET, &root, 1000).is_err());
     }
 
     #[test]

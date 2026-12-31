@@ -18,6 +18,13 @@ source for _why_ anything is the way it is; this file is the summary.
 - **Intercepted requests.** When that header names an origin, the request goes
   to that provider with the client's own credential, after the model list, rate
   limit and budget are checked. See `docs/api/auth.md`.
+- **Sign-in by a trusted front.** The same secret signs people in to the admin
+  API and the UI as viewer or operator (`x-fastllm-admin`), under their own name
+  in the audit log.
+- **The UI inside another page.** It works under any path, and
+  `/?embed=usage,overview` shows only those screens, without brand or sign-in.
+- **Settings as one document.** `PUT /admin/settings` applies providers, models
+  and callers in one transaction; `GET` returns the digest of the one in force.
 - **Compressed request bodies**: gzip, deflate and zstd, which Claude Code and
   Codex send. Previously a 400.
 

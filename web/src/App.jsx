@@ -169,18 +169,37 @@ export const NAV = [
   },
 ];
 
-/** The nav minus anything this deployment cannot do. */
-export function visibleNav(config) {
+/** The nav minus anything this deployment cannot do, or `only` leaves out. */
+export function visibleNav(config, only = null) {
   return NAV.map((group) => ({
     ...group,
     items: group.items.filter(
-      (item) => !item.needs || Boolean(config?.[item.needs]),
+      (item) =>
+        (!item.needs || Boolean(config?.[item.needs])) &&
+        (!only || only.includes(item.id)),
     ),
   })).filter((group) => group.items.length > 0);
 }
 
+/**
+ * The screens to show inside somebody else's page, or null for the whole UI.
+ *
+ * `/?embed=usage,overview` drops the brand, the sign-in form and the log-out
+ * button, which belong to the page around it, and offers only the screens
+ * named. This is presentation: what a person may *do* is decided by the role
+ * the front signed them in with (docs/api/auth.md, "Signing people in").
+ */
+export function embeddedScreens(search = window.location.search) {
+  const value = new URLSearchParams(search).get("embed");
+  if (value === null) return null;
+  const named = value.split(",").filter((id) => SCREENS[id]);
+  return named.length > 0 ? named : ["overview"];
+}
+
 function screenFromHash() {
   const id = window.location.hash.replace(/^#\/?/, "");
+  const only = embeddedScreens();
+  if (only) return only.includes(id) ? id : only[0];
   return SCREENS[id] ? id : "overview";
 }
 
@@ -226,12 +245,23 @@ export function App() {
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
+  const only = embeddedScreens();
+
   const go = (id) => {
+    if (only && !only.includes(id)) return;
     window.location.hash = `#/${id}`;
     setScreen(id);
   };
 
   if (authed === null) return null;
+  if (!authed && only) {
+    // Nobody can sign in here: the page around this one did that.
+    return (
+      <div style={{ padding: 24 }}>
+        <ErrorNote>{error || "Not signed in. Reload the page."}</ErrorNote>
+      </div>
+    );
+  }
   if (!authed) {
     return (
       <Login
@@ -272,157 +302,169 @@ export function App() {
         color: "var(--fg)",
       }}
     >
-      <aside
-        style={{
-          width: 228,
-          flex: "none",
-          borderRight: "1px solid var(--line-mid)",
-          display: "flex",
-          flexDirection: "column",
-          background: "var(--panel-2)",
-        }}
-      >
-        <div
+      {(!only || only.length > 1) && (
+        <aside
           style={{
-            padding: "18px 18px 16px",
-            borderBottom: "1px solid var(--line-mid)",
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-          }}
-        >
-          {/* The icon, not the full logo: the brand guide reserves the
-              horizontal logo for spaces where its tagline stays legible. */}
-          <img
-            src="/favicon.png"
-            alt=""
-            style={{ width: 20, height: 20, display: "block" }}
-          />
-          <span
-            style={{ font: "600 15px/1 var(--mono)", letterSpacing: "-.02em" }}
-          >
-            fastllm
-          </span>
-          <span
-            style={{ font: "400 15px/1 var(--mono)", color: "var(--fg-4)" }}
-          >
-            proxy
-          </span>
-        </div>
-        <nav
-          style={{
-            flex: 1,
-            overflow: "auto",
-            padding: "14px 10px",
+            width: 228,
+            flex: "none",
+            borderRight: "1px solid var(--line-mid)",
             display: "flex",
             flexDirection: "column",
-            gap: 16,
+            background: "var(--panel-2)",
           }}
         >
-          {visibleNav(config).map((group) => (
+          {!only && (
             <div
-              key={group.label}
-              style={{ display: "flex", flexDirection: "column", gap: 2 }}
+              style={{
+                padding: "18px 18px 16px",
+                borderBottom: "1px solid var(--line-mid)",
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+              }}
+            >
+              {/* The icon, not the full logo: the brand guide reserves the
+              horizontal logo for spaces where its tagline stays legible. */}
+              <img
+                src="./favicon.png"
+                alt=""
+                style={{ width: 20, height: 20, display: "block" }}
+              />
+              <span
+                style={{
+                  font: "600 15px/1 var(--mono)",
+                  letterSpacing: "-.02em",
+                }}
+              >
+                fastllm
+              </span>
+              <span
+                style={{ font: "400 15px/1 var(--mono)", color: "var(--fg-4)" }}
+              >
+                proxy
+              </span>
+            </div>
+          )}
+          <nav
+            style={{
+              flex: 1,
+              overflow: "auto",
+              padding: "14px 10px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 16,
+            }}
+          >
+            {visibleNav(config, only).map((group) => (
+              <div
+                key={group.label}
+                style={{ display: "flex", flexDirection: "column", gap: 2 }}
+              >
+                <div
+                  style={{
+                    font: "500 10px/1 var(--sans)",
+                    color: "var(--fg-5)",
+                    letterSpacing: ".12em",
+                    padding: "0 8px 8px",
+                  }}
+                >
+                  {group.label}
+                </div>
+                {group.items.map((item) => {
+                  const on = screen === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      onClick={() => go(item.id)}
+                      aria-current={on ? "page" : undefined}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 9,
+                        width: "100%",
+                        textAlign: "left",
+                        background: on ? "var(--line-soft)" : "none",
+                        border: "none",
+                        borderRadius: 8,
+                        color: on ? "var(--fg)" : "var(--fg-3)",
+                        padding: "8px 9px",
+                        font: `${on ? 500 : 400} 12.5px var(--sans)`,
+                      }}
+                    >
+                      <span
+                        style={{
+                          width: 3,
+                          height: 14,
+                          borderRadius: 2,
+                          flex: "none",
+                          background: on ? "var(--accent)" : "transparent",
+                        }}
+                      />
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
+          </nav>
+          {!only && (
+            <div
+              style={{
+                padding: 12,
+                borderTop: "1px solid var(--line-mid)",
+                display: "flex",
+                alignItems: "center",
+                gap: 10,
+              }}
             >
               <div
                 style={{
-                  font: "500 10px/1 var(--sans)",
-                  color: "var(--fg-5)",
-                  letterSpacing: ".12em",
-                  padding: "0 8px 8px",
+                  width: 28,
+                  height: 28,
+                  borderRadius: 7,
+                  background: "var(--accent-bg)",
+                  color: "var(--accent-soft)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  font: "600 11px var(--mono)",
+                  flex: "none",
                 }}
               >
-                {group.label}
+                {(config?.you || who || "op").slice(0, 2).toUpperCase()}
               </div>
-              {group.items.map((item) => {
-                const on = screen === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    onClick={() => go(item.id)}
-                    aria-current={on ? "page" : undefined}
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 9,
-                      width: "100%",
-                      textAlign: "left",
-                      background: on ? "var(--line-soft)" : "none",
-                      border: "none",
-                      borderRadius: 8,
-                      color: on ? "var(--fg)" : "var(--fg-3)",
-                      padding: "8px 9px",
-                      font: `${on ? 500 : 400} 12.5px var(--sans)`,
-                    }}
-                  >
-                    <span
-                      style={{
-                        width: 3,
-                        height: 14,
-                        borderRadius: 2,
-                        flex: "none",
-                        background: on ? "var(--accent)" : "transparent",
-                      }}
-                    />
-                    {item.label}
-                  </button>
-                );
-              })}
-            </div>
-          ))}
-        </nav>
-        <div
-          style={{
-            padding: 12,
-            borderTop: "1px solid var(--line-mid)",
-            display: "flex",
-            alignItems: "center",
-            gap: 10,
-          }}
-        >
-          <div
-            style={{
-              width: 28,
-              height: 28,
-              borderRadius: 7,
-              background: "var(--accent-bg)",
-              color: "var(--accent-soft)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              font: "600 11px var(--mono)",
-              flex: "none",
-            }}
-          >
-            {(config?.you || who || "op").slice(0, 2).toUpperCase()}
-          </div>
-          <div style={{ flex: 1, minWidth: 0 }}>
-            <div
-              style={{
-                font: "500 12px/1.2 var(--sans)",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              }}
-            >
-              {/* `config.you` rather than only the login response: the session
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div
+                  style={{
+                    font: "500 12px/1.2 var(--sans)",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {/* `config.you` rather than only the login response: the session
                   cookie is HttpOnly, so after a reload the browser has no way
                   to know whose session it is holding, and this read the
                   operator's name until the first refresh and "signed in"
                   forever after. */}
-              {config?.you || who || "signed in"}
+                  {config?.you || who || "signed in"}
+                </div>
+                <div
+                  style={{
+                    font: "400 10px/1.3 var(--sans)",
+                    color: "var(--fg-4)",
+                  }}
+                >
+                  session cookie
+                </div>
+              </div>
+              <Button variant="small" onClick={logout} title="Log out">
+                exit
+              </Button>
             </div>
-            <div
-              style={{ font: "400 10px/1.3 var(--sans)", color: "var(--fg-4)" }}
-            >
-              session cookie
-            </div>
-          </div>
-          <Button variant="small" onClick={logout} title="Log out">
-            exit
-          </Button>
-        </div>
-      </aside>
+          )}
+        </aside>
+      )}
 
       <div
         style={{
@@ -453,7 +495,7 @@ export function App() {
             {active.subtitle}
           </div>
           <div style={{ flex: 1 }} />
-          {config && (
+          {config && !only && (
             <>
               <Pill tone="quiet" mono>
                 v{config.version}

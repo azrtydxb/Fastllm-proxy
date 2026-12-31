@@ -107,6 +107,12 @@ anything reads them, capped at `--max-body-mb` of output (`src/decode.rs`). An
 intercepted request is forwarded in its original bytes and only a copy is
 decompressed.
 
+The same front can own the control plane's configuration. It signs its people in
+with a second header, and sends providers, models and callers as one document
+(`PUT /admin/settings`, `src/control/api/settings.rs`), which is applied in one
+transaction and published as a snapshot like any other change. Rows it made
+carry `from_settings`, so what somebody made by hand is never touched.
+
 ## The Anthropic frontend
 
 `POST /v1/messages` (`src/protocol/messages.rs`) faces the client rather than
@@ -224,7 +230,8 @@ Two decisions in that flow are load-bearing:
 Admin routes are gated by a session _and_ a per-route permission, drawn from
 the same `roles → permissions` model the inference side uses: `usage:read` for
 reads, `key:create` and `key:revoke` for key lifecycle, `config:write` for
-everything else.
+everything else. Somebody a trusted front signed in has no roles here: a
+`viewer` holds `usage:read`, an `operator` all four.
 
 Two things an operator should know rather than discover:
 

@@ -59,7 +59,9 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 /** Every request the UI made, in order. */
 const sent = [];
-globalThis.fetch = async (path, init = {}) => {
+globalThis.fetch = async (relative, init = {}) => {
+  // The page asks relative to itself; the fixtures are keyed by route.
+  const path = `/${relative}`;
   const method = init.method || "GET";
   let body = null;
   if (init.body) {
@@ -337,9 +339,12 @@ await click(byText("+ Add rule"));
     );
     check("position is sent", typeof call.body.position === "number");
   }
-  const firstTargetPost = [...sent].reverse().find(
-    (r) => r.method === "POST" && /\/admin\/rules\/[^/]+\/targets$/.test(r.path),
-  );
+  const firstTargetPost = [...sent]
+    .reverse()
+    .find(
+      (r) =>
+        r.method === "POST" && /\/admin\/rules\/[^/]+\/targets$/.test(r.path),
+    );
   check(
     "creating a rule with a pool first target posts model_pool_id",
     firstTargetPost?.body?.model_pool_id ===
@@ -455,7 +460,8 @@ await goto("routing");
     const t = lastCall("POST", "/admin/rules/");
     check(
       "rule pool target POST uses model_pool_id",
-      !!t && t.path.endsWith("/targets") &&
+      !!t &&
+        t.path.endsWith("/targets") &&
         t.body.model_pool_id === "00000000-0000-4000-8000-000000000030" &&
         t.body.provider_model_id === undefined,
       `sent ${JSON.stringify(t)}`,
@@ -486,7 +492,8 @@ await goto("routing");
     const t = lastCall("POST", "/admin/frontend-models/");
     check(
       "Defaults pool target POST uses model_pool_id",
-      !!t && t.path.endsWith("/defaults") &&
+      !!t &&
+        t.path.endsWith("/defaults") &&
         t.body.model_pool_id === "00000000-0000-4000-8000-000000000030" &&
         t.body.provider_model_id === undefined,
       `sent ${JSON.stringify(t)}`,

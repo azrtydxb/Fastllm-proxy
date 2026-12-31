@@ -68,6 +68,7 @@ DOMAINS: dict[str, list[str]] = {
     "fastllm-deployment": [
         r"^/admin/config$",
         r"^/admin/deployment$",
+        r"^/admin/settings$",
         r"^/admin/snapshot/",
         r"^/snapshot$",
         r"^/health-report$",

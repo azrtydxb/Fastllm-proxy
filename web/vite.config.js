@@ -7,6 +7,8 @@ import react from "@vitejs/plugin-react";
 // including why a missing/empty dist/ must not fail `cargo build`.
 export default defineConfig({
   plugins: [react()],
+  // Relative asset URLs, so the built page also works under a front's path.
+  base: "./",
   build: {
     outDir: "dist",
     // Emptied so a renamed chunk from a previous build cannot linger and get

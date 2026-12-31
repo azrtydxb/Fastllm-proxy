@@ -23,6 +23,8 @@ curl -sk -b /tmp/ck https://192.168.10.129:4001/admin/...
 | `GET` | `/admin/config` | What this process was started with, and who is asking | — |
 | `GET` | `/admin/deployment` | The FastllmProxy resource running this deployment, and its status | — |
 | `PATCH` | `/admin/deployment` | Change the shape of this deployment: image, replicas, policy, autoscaling | — |
+| `GET` | `/admin/settings` | Which settings document is in force | — |
+| `PUT` | `/admin/settings` | Make the configuration one document | — |
 | `POST` | `/admin/snapshot/rebuild` | Rebuild and republish the snapshot now | — |
 | `GET` | `/docs` | Swagger UI over the spec. The page pulls its bundle from a CDN, so an air-gapped deployment gets an empty page while /openapi.json still works | — |
 | `GET` | `/health` | Per-backend health, in-flight and error counts. Unauthenticated - exposes backend addresses | — |
