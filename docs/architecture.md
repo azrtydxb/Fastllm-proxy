@@ -90,7 +90,8 @@ the backend. The request is translated to a chat completion and handed to the
 same `proxy_request` every other call uses, so routing, cache affinity,
 budgets, rate limits and RBAC are not reimplemented and cannot drift; the
 answer, streamed or not, is translated back to Anthropic's shape. `x-api-key`
-is moved to `Authorization` before authentication.
+is copied to `Authorization` before authentication, and neither is sent on to
+the provider.
 
 When the routed backend itself speaks Anthropic, the translation stops at the
 frontend: `proxy_request` holds the client's original bytes and forwards those

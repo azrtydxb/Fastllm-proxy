@@ -8,6 +8,16 @@ source for _why_ anything is the way it is; this file is the summary.
 
 ## Unreleased
 
+### Security
+
+- **A client's credential no longer reaches the provider.** Only
+  `Authorization` was removed before a request went upstream, so the
+  `x-api-key` an Anthropic client sends (a gateway key, or a real Anthropic key
+  on an open gateway) was forwarded to any OpenAI-format backend that served
+  the request. `x-api-key`, `api-key`, `x-goog-api-key` and `cookie` are now
+  dropped as well. A gateway key used with an Anthropic client on an earlier
+  version should be considered seen by those providers, and rotated.
+
 ### Removed
 
 - **`FastllmSnapshotStale` alert** (`deploy/monitoring.yaml`). The snapshot age

@@ -112,13 +112,26 @@ const HOP_BY_HOP: &[&str] = &[
 /// Additionally dropped from the client's request before it goes upstream.
 ///
 /// `host` and `content-length` describe the old hop and are regenerated;
-/// `authorization` authenticates the client to *this* proxy and must never
-/// leak onward — the upstream gets the backend's own key or nothing.
+/// the rest authenticate the client to *this* proxy and must never leak
+/// onward — the upstream gets the backend's own key or nothing.
+///
+/// Every spelling a client uses for a credential is listed, not only the ones
+/// `authorize` reads. `backend.headers` overwrites just the one name that
+/// backend authenticates with, so an Anthropic client's `x-api-key` used to
+/// travel, intact, to whichever OpenAI-format provider served the request.
 ///
 /// Note that `content-length` is deliberately absent from the response side:
 /// the body is forwarded byte for byte, so an upstream length stays accurate
 /// and stripping it would force needless chunking on ordinary completions.
-const REQUEST_ONLY_STRIPPED: &[&str] = &["host", "content-length", "authorization"];
+const REQUEST_ONLY_STRIPPED: &[&str] = &[
+    "host",
+    "content-length",
+    "authorization",
+    "x-api-key",
+    "api-key",
+    "x-goog-api-key",
+    "cookie",
+];
 
 pub async fn handle(
     mut req: Request<Incoming>,
@@ -4334,10 +4347,19 @@ mod tests {
     }
 
     #[test]
-    fn authorization_is_not_forwarded_from_the_client() {
+    fn client_credentials_are_not_forwarded() {
         // The client's key authenticates it to the proxy; the upstream gets the
-        // backend's own key or none at all.
-        assert!(REQUEST_ONLY_STRIPPED.contains(&"authorization"));
+        // backend's own key or none at all. `tests/anthropic_frontend.rs`
+        // checks the same thing at a real upstream.
+        for name in [
+            "authorization",
+            "x-api-key",
+            "api-key",
+            "x-goog-api-key",
+            "cookie",
+        ] {
+            assert!(REQUEST_ONLY_STRIPPED.contains(&name), "{name}");
+        }
         assert!(REQUEST_ONLY_STRIPPED.contains(&"content-length"));
         assert!(REQUEST_ONLY_STRIPPED.contains(&"host"));
     }

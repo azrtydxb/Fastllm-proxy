@@ -92,6 +92,12 @@ frontend model cannot be bypassed by naming what it routes to.
 **No route returns a credential.** `api_keys.hash` is a verifier, not a
 display value, and is in no response body.
 
+**No provider receives a client's credential.** `Authorization`, `x-api-key`,
+`api-key`, `x-goog-api-key` and `cookie` are removed from a request before it
+goes upstream, whatever the backend's protocol; the backend gets its own
+configured key or none. `tests/anthropic_frontend.rs` checks it at the
+receiving end.
+
 `upstream_api_key` is the one secret that cannot be reduced to a hash — the
 proxy has to present it to the backend as a bearer token — so it is encrypted
 with `FASTLLM_ENCRYPTION_KEY` (32 bytes, `openssl rand -hex 32`) before it
