@@ -6088,6 +6088,9 @@ async fn usage_summary(
         // rows written before `model_name` existed.
         "model" => "coalesce(u.model_name, m.name)",
         "principal" => "p.name",
+        // The person or device a trusted front named, and the principal for
+        // everybody else, so the rows still add up to all traffic.
+        "subject" => "coalesce(u.subject, p.name)",
         "day" => "to_char(date_trunc('day', u.at), 'YYYY-MM-DD')",
         // What the *caller asked for*, which for a frontend model is the
         // virtual name and for anything else is the model itself. Grouping on
@@ -6098,7 +6101,9 @@ async fn usage_summary(
         other => {
             return Err(api_error(
                 StatusCode::BAD_REQUEST,
-                format!("group_by {other:?} is not one of: model, principal, day, frontend_model"),
+                format!(
+                "group_by {other:?} is not one of: model, principal, subject, day, frontend_model"
+            ),
             ))
         }
     };
@@ -7354,6 +7359,7 @@ async fn post_usage(
     let mut reported_cost: Vec<Option<i64>> = Vec::with_capacity(submitted);
     let mut usage_reported: Vec<bool> = Vec::with_capacity(submitted);
     let mut refusal: Vec<Option<String>> = Vec::with_capacity(submitted);
+    let mut subjects: Vec<Option<String>> = Vec::with_capacity(submitted);
     for e in &body.events {
         principal_ids.push(e.principal_id);
         models.push(e.model.clone());
@@ -7366,6 +7372,7 @@ async fn post_usage(
         requested_model.push(e.requested_model.clone());
         backend_ids.push(e.backend_id);
         tags.push(e.tag.clone());
+        subjects.push(e.subject.clone());
         reported_cost.push(e.cost_micros.map(|c| c.min(i64::MAX as u64) as i64));
         usage_reported.push(e.usage_reported);
         // Serialised through the enum rather than formatted ad hoc, so the
@@ -7399,19 +7406,19 @@ async fn post_usage(
         "WITH input AS (
             SELECT * FROM UNNEST($1::uuid[], $2::text[], $3::bigint[], $4::bigint[], \
                 $5::timestamptz[], $6::int[], $7::int[], $8::smallint[], $9::text[], \
-                $10::bigint[], $11::boolean[], $12::text[], $13::uuid[], $14::text[])
+                $10::bigint[], $11::boolean[], $12::text[], $13::uuid[], $14::text[], $15::text[])
                 AS t(principal_id, model_name, prompt_tokens, completion_tokens, at,
                      duration_ms, ttft_ms, status, requested_model, reported_cost,
-                     usage_reported, refusal, backend_id, tag)
+                     usage_reported, refusal, backend_id, tag, subject)
          )
          INSERT INTO usage_events (principal_id, provider_model_id, model_backend_id, model_name,
                                    provider_name, prompt_tokens, completion_tokens, at,
                                    duration_ms, ttft_ms, status, requested_model, usage_reported,
-                                   refusal, tag, cost_micros)
+                                   refusal, tag, subject, cost_micros)
          SELECT i.principal_id, m.id, mb.id, i.model_name, pr.name,
                 i.prompt_tokens, i.completion_tokens, i.at,
                 i.duration_ms, i.ttft_ms, i.status, i.requested_model, i.usage_reported,
-                i.refusal, i.tag,
+                i.refusal, i.tag, i.subject,
                 -- Computed here, from the price at the time the request
                 -- happened, and stored. Deriving it on read would let a later
                 -- price change silently rewrite history; what a request cost is
@@ -7485,6 +7492,7 @@ async fn post_usage(
     .bind(&refusal)
     .bind(&backend_ids)
     .bind(&tags)
+    .bind(&subjects)
     .fetch_all(&ctx.pool)
     .await
     .map_err(|e| db_error("usage ingestion", &e))?;
@@ -10917,6 +10925,7 @@ mod tests {
         UsageEvent {
             principal_id,
             key_id: None,
+            subject: None,
             model: model.to_string(),
             prompt_tokens: 10,
             completion_tokens: 5,
@@ -12754,6 +12763,38 @@ mod tests {
             rows.iter().any(|r| r.key.as_deref() == Some(&model_name)),
             "a request that named a provider model still groups under it"
         );
+
+        // And by the person a trusted front named; a request without one
+        // falls back to its principal rather than vanishing.
+        let mut vouched = usage_event(principal_id, &model_name);
+        vouched.subject = Some("vgroup-tablet".into());
+        let _ = post_usage(
+            State(ctx.clone()),
+            auth_header(&ctx.proxy_token),
+            Json(UsageBatchRequest {
+                events: vec![vouched],
+            }),
+        )
+        .await
+        .unwrap();
+        let rows = usage_summary(
+            State(ctx.clone()),
+            RequireRead,
+            axum::extract::Query(UsageQuery {
+                group_by: "subject".into(),
+                since: None,
+                until: None,
+                limit: 1000,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let of = |name: &str| rows.iter().find(|r| r.key.as_deref() == Some(name));
+        assert_eq!(of("vgroup-tablet").expect("its own row").requests, 1);
+        assert!(rows.iter().any(
+            |r| r.key.as_deref().is_some_and(|k| k.starts_with("vgroup-p-")) && r.requests == 2
+        ));
         // Deliberately checked here rather than assumed: an unknown grouping
         // must be refused, not interpolated into the query text.
         assert!(usage_summary(

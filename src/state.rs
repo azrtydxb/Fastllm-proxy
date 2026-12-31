@@ -55,6 +55,9 @@ pub struct AppState {
     /// The size `body_budget` was created with, in KiB.
     pub body_budget_kib: usize,
     pub max_retries: usize,
+    /// Shared with a front that vouches for its callers; see
+    /// [`crate::trusted`]. `None` ignores the header altogether.
+    pub trusted_caller_secret: Option<String>,
     /// Bounds time-to-first-byte only. Generation itself is unbounded — a long
     /// completion is not a hung upstream.
     pub upstream_headers_timeout: Duration,
@@ -294,6 +297,7 @@ impl AppState {
             body_budget_kib: 1024,
             retry_budget: Default::default(),
             max_retries: 0,
+            trusted_caller_secret: None,
             upstream_headers_timeout: Duration::from_secs(1),
             unhealthy_after: 1,
             consecutive_timeout_threshold: 1,

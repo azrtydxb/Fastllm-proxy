@@ -46,6 +46,10 @@ pub struct UsageEvent {
     /// can happen: the request path does no I/O.
     #[serde(default)]
     pub key_id: Option<crate::snapshot::KeyId>,
+    /// The person or device a trusted front said was calling
+    /// (`crate::trusted`). `None` for every caller with a key of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
     /// Model *name*, not an internal database id: the data plane only ever
     /// knows the model the way the snapshot named it
     /// (`snapshot::ModelDef::name`). The control plane resolves this to
@@ -443,6 +447,7 @@ mod tests {
         UsageEvent {
             principal_id,
             key_id: None,
+            subject: None,
             model: "m".into(),
             prompt_tokens: 1,
             completion_tokens: 1,

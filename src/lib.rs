@@ -16,6 +16,7 @@ pub mod cache;
 pub mod config;
 #[cfg(feature = "control")]
 pub mod control;
+pub mod decode;
 pub mod engine_metrics;
 pub mod engine_scrape;
 pub mod health;
@@ -39,6 +40,7 @@ pub mod source;
 pub mod state;
 pub mod tail_buffer;
 pub mod telemetry;
+pub mod trusted;
 pub mod upstream;
 pub mod usage;
 pub mod vector;

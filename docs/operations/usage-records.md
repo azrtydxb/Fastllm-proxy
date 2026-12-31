@@ -39,6 +39,13 @@ turned away". Blending them into one error rate tells an operator to do
 neither of the two available things — raise a budget, or go and look at a GPU
 node.
 
+`subject` is the person or device a
+[trusted front](../api/auth.md#trusted-callers) named, and NULL for a caller
+with a key. `tag` is `intercepted` for a request that went to a provider on the
+caller's own account: such a row costs this deployment nothing, and has a
+`cost_micros` only if the model happens to be priced here. The rollup does not
+keep `subject`, so names disappear after the retention window.
+
 ### Retention
 
 `usage_events` takes one row per request now, so it has a policy rather than

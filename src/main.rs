@@ -266,6 +266,12 @@ struct Cli {
     #[arg(long, env = "FASTLLM_PROXY_TOKEN")]
     proxy_token: Option<String>,
 
+    /// Secret shared with a front that vouches for its callers, such as a
+    /// firewall. A request may then carry a signed `x-fastllm-caller` header
+    /// naming its principal instead of an API key. At least 32 characters.
+    #[arg(long, env = "FASTLLM_TRUSTED_CALLER_SECRET", hide_env_values = true)]
+    trusted_caller_secret: Option<String>,
+
     /// Where `Http` mode keeps its last-known-good snapshot, so a control
     /// plane outage degrades to "stop learning about changes" rather than
     /// "stop serving".
@@ -626,12 +632,6 @@ async fn run_command(command: &Command) -> Result<()> {
     }
 }
 
-/// The flags this process was started with, for `GET /admin/config`.
-///
-/// Assembled here because this is the only place that has the parsed CLI; the
-/// control plane would otherwise have to guess, and a settings screen showing
-/// a guessed default is worse than one showing nothing.
-#[cfg(feature = "control")]
 /// The webhook sender for this process, or a disabled one when no URL was
 /// given — which is the default, and costs nothing.
 fn webhook_sender(
@@ -652,6 +652,12 @@ fn webhook_sender(
     })
 }
 
+/// The flags this process was started with, for `GET /admin/config`.
+///
+/// Assembled here because this is the only place that has the parsed CLI; the
+/// control plane would otherwise have to guess, and a settings screen showing
+/// a guessed default is worse than one showing nothing.
+#[cfg(feature = "control")]
 fn deployment_facts(cli: &Cli, role: &str) -> fastllm_proxy::control::api::Deployment {
     fastllm_proxy::control::api::Deployment {
         role: role.to_string(),
@@ -993,6 +999,20 @@ fn require_proxy_token(cli: &Cli) -> Result<String> {
              credential) and /usage (a write route). Refusing to start with it unset is safer \
              than serving with those routes open to anyone.",
     )
+}
+
+/// The secret shared with a trusted front, if there is one.
+///
+/// Refuses a short one. It is the whole of what stands between "a signed
+/// header" and "any header", and it is guessed offline from one captured value.
+fn trusted_caller_secret(cli: &Cli) -> Result<Option<String>> {
+    let secret = cli.trusted_caller_secret.clone().filter(|s| !s.is_empty());
+    if secret.as_ref().is_some_and(|s| s.len() < 32) {
+        anyhow::bail!(
+            "--trusted-caller-secret must be at least 32 characters; try `openssl rand -hex 32`"
+        );
+    }
+    Ok(secret)
 }
 
 /// `--role control`: database and admin API, no proxy listener at all.
@@ -1553,6 +1573,7 @@ fn build_app_state(
         body_budget_kib: cli.max_inflight_body_mb.saturating_mul(1024).max(1),
         retry_budget: Default::default(),
         max_retries: cli.max_retries,
+        trusted_caller_secret: trusted_caller_secret(cli)?,
         #[cfg(feature = "classifier")]
         classifier: ArcSwap::from_pointee(fastllm_proxy::classifier::Classifier::default()),
         #[cfg(feature = "classifier")]

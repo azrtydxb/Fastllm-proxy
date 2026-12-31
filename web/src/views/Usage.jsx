@@ -40,6 +40,7 @@ const RANGES = [
 
 const GROUPS = [
   ["principal", "By principal"],
+  ["subject", "By person or device"],
   ["model", "By model"],
   ["frontend_model", "By frontend model"],
   ["day", "By day"],

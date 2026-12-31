@@ -127,6 +127,7 @@ machine.
 | `--database-url`                  | —                                | Required by `all` and `control`; unused by `proxy`                                                                                                |
 | `--control-url`                   | —                                | Control plane to poll in `proxy` mode. Absent means `File` mode                                                                                   |
 | `--proxy-token`                   | —                                | Presented to a control plane by `proxy`; required of callers by `all`/`control`                                                                   |
+| `--trusted-caller-secret`         | —                                | Accept callers vouched for by a front holding this secret. See [Trusted callers](api/auth.md#trusted-callers)                                     |
 | `--snapshot-cache`                | `/var/lib/fastllm/snapshot.json` | Last-known-good snapshot, so a control-plane outage degrades to "stops learning about changes" rather than "stops serving"                        |
 | `--admin-port`                    | `4001`                           | Admin API bind port (`all`/`control`)                                                                                                             |
 | `--snapshot-rebuild-interval`     | `5`                              | Seconds between control-plane rebuilds independent of admin writes                                                                                |

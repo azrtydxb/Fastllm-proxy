@@ -34,6 +34,50 @@ Creates the named principal if it does not exist yet (as `kind = 'user'`), sets 
 
 Whether it gets its own reachable address is a deployment decision about _that_ network. `deploy/control.yaml` gives it one — a separate `LoadBalancer` on a pinned VIP, TLS-only, distinct from the gateway's — on the reasoning that the honest alternative was not "unreachable" but "every operator port-forwards first". On a network you do not control, bind it to a cluster-internal Service or localhost instead. Either way, it stays a separate Service from the proxy's.
 
+## Trusted callers
+
+A front that already knows who is calling, such as a firewall that identified
+the device or the signed-in person, can vouch for them instead of giving each
+one an API key. Start the proxy with `--trusted-caller-secret`
+(`FASTLLM_TRUSTED_CALLER_SECRET`, at least 32 characters) and send one header
+per request:
+
+```
+x-fastllm-caller: v1.<hex of the JSON below>.<hex HMAC-SHA256>
+```
+
+The MAC is computed with the secret over everything before the last dot,
+`v1.` included. For the secret `secret` and the JSON
+`{"exp":1100,"principal":"kids"}` it is
+`c018d8286addc70d3deccf591d6b01b522af3de644dadf2701ce9e675e8cfb83`.
+
+| field       |                                                                                                    |
+| ----------- | -------------------------------------------------------------------------------------------------- |
+| `exp`       | Unix seconds, at most 300 ahead. An assertion can be replayed until then                           |
+| `principal` | Name of the principal whose grants, limits and budget apply                                        |
+| `subject`   | Optional. The person or device, recorded on the usage row (`?group_by=subject`)                    |
+| `origin`    | Optional. `https://host` the client was calling; see below                                         |
+| `models`    | Optional, with `origin`. Models the caller may name, exact or ending in `*`. Absent means any model |
+
+An invalid header is a 401, even beside a valid API key, and so is one sent
+twice. An unknown principal is a 403. An unknown field is refused, because it
+may be a restriction this version cannot apply. Without the flag the header is
+ignored. The front must remove the header from what clients send.
+
+**With `origin`, the request goes to that provider and nowhere else**, with the
+client's own credentials, path, query and body bytes. The gateway checks
+`models`, the principal's rate limit and its budget, and records the usage with
+the tag `intercepted`. Things to know:
+
+- A `POST` that names no recognisable model is refused while `models` is set,
+  except for uploads, sign-in and telemetry. That includes batches, whose
+  models are one level down.
+- Token counts come from the response. An OpenAI chat stream carries none
+  unless the client asked for them, and Gemini's are not read, so those rows
+  have `usage_reported = false` and do not count towards a token budget.
+- Request bodies are read whole, so `--max-body-mb` applies to uploads too.
+- WebSocket upgrades are not carried.
+
 ## Management UI
 
 `--role all`/`control` serve a React dashboard from `/` and `/ui/*` (`src/control/ui.rs`; frontend source in `web/`). `--role proxy` serves no UI at all; `control::api::serve`, where the UI's fallback route is mounted, is never called for that role.

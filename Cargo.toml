@@ -76,6 +76,11 @@ chrono = { version = "0.4", features = ["serde"] }
 # creation time of the row it names.
 uuid = { version = "1", features = ["serde", "v4", "v5"] }
 hex = "0.4"
+# Request bodies arrive compressed from clients that expected to be talking to
+# their provider directly (src/decode.rs). `ruzstd` rather than `zstd` because
+# it is Rust all the way down and only the decoder is on the request path.
+flate2 = "1"
+ruzstd = "0.8"
 rand = { version = "0.9", optional = true }
 # Already pulled in transitively by rustls/tokio-rustls (see the `ring`
 # features on those two above) — this promotes it to a direct dependency so

@@ -36,6 +36,11 @@ flowchart LR
 
     backend([vLLM / SGLang / OpenRouter<br/>/ any OpenAI-compatible])
 
+    front([trusted front<br/>e.g. a firewall])
+    front -->|"signed x-fastllm-caller"| auth
+    front -->|"…with an origin"| icpt["intercept<br/>model list · limits · usage"]
+    icpt -->|"client's own credential"| origin([the origin it was calling])
+    icpt -.reads.-> snap
     client -->|"Bearer sk-…"| auth --> route --> limit --> fwd --> backend
     aclient -->|"x-api-key"| msgs -->|"chat completion"| auth
     fwd -.->|"response translated back"| msgs
@@ -82,6 +87,25 @@ principal, an expiry comparison, one set lookup for the model, and — when the
 principal has a limit — an `RwLock` read plus up to two short mutex-guarded
 bucket operations. No graph walk, no I/O, no lock held across an await, no
 allocation beyond what the body already needed.
+
+## Trusted fronts and intercepted requests
+
+A front holding `--trusted-caller-secret` names the principal in a signed
+header (`src/trusted.rs`), which replaces the key lookup and nothing else: the
+request then takes the ordinary path.
+
+When the header also names an origin, the request was on its way to a provider
+and takes a path of its own (`src/proxy/intercept.rs`). It is a separate
+function because its credential rule is the opposite one: the client's key goes
+along, so there must be no routing or failover in reach of it. It shares
+`admit` (budget, then rate limit) and the usage recording with the ordinary
+path. The assertion carries the allowed models, since grants only name models
+this gateway serves.
+
+Compressed request bodies (gzip, deflate, zstd) are decompressed once, before
+anything reads them, capped at `--max-body-mb` of output (`src/decode.rs`). An
+intercepted request is forwarded in its original bytes and only a copy is
+decompressed.
 
 ## The Anthropic frontend
 
