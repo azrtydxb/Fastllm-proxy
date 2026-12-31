@@ -175,6 +175,14 @@ code,
   }
 }
 
+/* The columns are inline styles, so only !important reaches them. Side by side
+   they overlap in a narrow window, such as a page that embeds a screen. */
+@media (max-width: 700px) {
+  .fl-grid {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   * {
     animation: none !important;

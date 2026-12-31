@@ -92,6 +92,7 @@ export function Card({
 export function Grid({ cols, gap = 14, children, style }) {
   return (
     <div
+      className="fl-grid"
       style={{
         display: "grid",
         gridTemplateColumns:
