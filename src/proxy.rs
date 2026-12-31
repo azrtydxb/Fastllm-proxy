@@ -20,7 +20,7 @@ use crate::upstream::{BoxError, UpstreamBody};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Body, Frame, Incoming};
-use hyper::header::{HeaderValue, CONTENT_LENGTH, CONTENT_TYPE};
+use hyper::header::{HeaderValue, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use pin_project_lite::pin_project;
 use serde::Deserialize;
@@ -49,6 +49,8 @@ macro_rules! span_field {
         }
     };
 }
+
+mod intercept;
 
 use crate::multipart;
 use crate::protocol;
@@ -112,18 +114,55 @@ const HOP_BY_HOP: &[&str] = &[
 /// Additionally dropped from the client's request before it goes upstream.
 ///
 /// `host` and `content-length` describe the old hop and are regenerated;
-/// `authorization` authenticates the client to *this* proxy and must never
-/// leak onward — the upstream gets the backend's own key or nothing.
+/// the rest authenticate the client to *this* proxy and must never leak
+/// onward — the upstream gets the backend's own key or nothing.
+///
+/// Every spelling a client uses for a credential is listed, not only the ones
+/// `authorize` reads. `backend.headers` overwrites just the one name that
+/// backend authenticates with, so an Anthropic client's `x-api-key` used to
+/// travel, intact, to whichever OpenAI-format provider served the request.
 ///
 /// Note that `content-length` is deliberately absent from the response side:
 /// the body is forwarded byte for byte, so an upstream length stays accurate
 /// and stripping it would force needless chunking on ordinary completions.
-const REQUEST_ONLY_STRIPPED: &[&str] = &["host", "content-length", "authorization"];
+const REQUEST_ONLY_STRIPPED: &[&str] = &[
+    "host",
+    "content-length",
+    "authorization",
+    "x-api-key",
+    "api-key",
+    "x-goog-api-key",
+    "cookie",
+    crate::trusted::CALLER_HEADER,
+];
+
+/// Who a request is accounted to, beyond the principal that authorised it.
+#[derive(Debug, Clone, Default)]
+struct CallerTag {
+    /// Which key authenticated, so every usage row can name it and the control
+    /// plane can stamp its `last_used_at`.
+    key_id: Option<crate::snapshot::KeyId>,
+    /// The person or device a trusted front named (`crate::trusted`).
+    subject: Option<String>,
+}
 
 pub async fn handle(
     mut req: Request<Incoming>,
     state: Arc<AppState>,
 ) -> Result<Response<ResBody>, hyper::Error> {
+    // Before any route of this proxy's own: an intercepted request is for the
+    // provider, whatever its path looks like, and `/health` on that host is
+    // not a question about this one.
+    let assertion = match trusted_assertion(&req, &state) {
+        Ok(a) => a,
+        Err(rejection) => return Ok(*rejection),
+    };
+    if let Some(a) = &assertion {
+        if a.origin.is_some() {
+            return Ok(intercept::forward(req, state, a).await);
+        }
+    }
+
     let path = req.uri().path().to_string();
     let method = req.method().clone();
 
@@ -229,7 +268,11 @@ pub async fn handle(
         );
 
     let snapshot = state.snapshot.load_full();
-    let (principal, auth_key_id) = match authorize(&req, &snapshot) {
+    let authorized = match &assertion {
+        Some(a) => vouched_principal(a, &snapshot),
+        None => authorize(&req, &snapshot),
+    };
+    let (principal, caller) = match authorized {
         Ok(p) => p,
         Err(rejection) => {
             // Counted here rather than inside `authorize`, which has no access
@@ -256,7 +299,7 @@ pub async fn handle(
     if method == Method::POST {
         match subpath {
             "/messages" => {
-                return Ok(messages_request(req, state, principal, auth_key_id, &snapshot).await)
+                return Ok(messages_request(req, state, principal, caller, &snapshot).await)
             }
             "/messages/count_tokens" => return Ok(count_tokens(req, &state).await),
             _ => {}
@@ -322,9 +365,7 @@ pub async fn handle(
 
     if method == Method::POST && PROXIED_SUFFIXES.contains(&subpath) {
         let subpath = subpath.to_string();
-        return Ok(
-            proxy_request(req, state, subpath, principal, auth_key_id, &snapshot, None).await,
-        );
+        return Ok(proxy_request(req, state, subpath, principal, caller, &snapshot, None).await);
     }
 
     Ok(error_response(
@@ -554,9 +595,9 @@ async fn proxy_request<B>(
     state: Arc<AppState>,
     subpath: String,
     principal: Option<&Principal>,
-    // Which key authenticated, travelling with the principal so every usage
-    // row this function writes can name it.
-    key_id: Option<crate::snapshot::KeyId>,
+    // Travels with the principal so every usage row this function writes can
+    // say which key, or which vouched-for person, it was.
+    caller: CallerTag,
     snapshot: &Snapshot,
     // The request's bytes in the *client's own* wire format, when that is not
     // OpenAI. Only the Anthropic frontend sets it. Held so the native
@@ -576,7 +617,7 @@ where
     // client's upload, which is otherwise invisible and looks like upstream
     // latency.
     let received_at = Instant::now();
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
 
     // Held until this function returns -- through retries and failover, which
     // is when the body is still resident -- and released before a streaming
@@ -587,31 +628,16 @@ where
     };
     state.retry_budget.note_request();
 
-    let collected = match Limited::new(body, state.max_body_bytes).collect().await {
-        Ok(c) => c.to_bytes(),
+    let collected = match read_body(&mut parts.headers, body, state.max_body_bytes).await {
+        Ok(b) => b,
         Err(e) => {
             state.requests_failed.fetch_add(1, Ordering::Relaxed);
-            // A body that outgrew the cap and a client that vanished mid-upload
-            // are different failures and deserve different statuses.
-            return if e
-                .downcast_ref::<http_body_util::LengthLimitError>()
-                .is_some()
-            {
+            if e.status == StatusCode::PAYLOAD_TOO_LARGE {
                 state
                     .telemetry
                     .record_rejection(crate::telemetry::Rejection::BodyTooLarge);
-                error_response(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "payload_too_large",
-                    &format!("request body exceeds {} bytes", state.max_body_bytes),
-                )
-            } else {
-                error_response(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    &format!("could not read the request body: {e}"),
-                )
-            };
+            }
+            return error_response(e.status, e.kind, &e.message);
         }
     };
 
@@ -881,7 +907,7 @@ where
         record_refusal(
             &state,
             principal,
-            key_id,
+            &caller,
             denied,
             StatusCode::FORBIDDEN,
             crate::usage::Refusal::Authorisation,
@@ -894,80 +920,20 @@ where
     };
     let target_model = primary_model;
 
-    // Budget enforcement (P3): after the fact, on purpose. Consumption is
-    // only known once a response completes (see the design doc's P3
-    // section), so this compares against `tokens_used` as of the last
-    // successful snapshot rebuild — a request that pushed a principal over
-    // budget still completed; this is what refuses the *next* one. One
-    // integer comparison, no I/O, same cost shape as the rate limiter below.
-    if let Some(principal) = principal {
-        if let Some(budget) = &principal.budget {
-            if budget.exhausted() {
-                state.requests_failed.fetch_add(1, Ordering::Relaxed);
-                state
-                    .telemetry
-                    .record_rejection(crate::telemetry::Rejection::OverBudget);
-                record_refusal(
-                    &state,
-                    Some(principal),
-                    key_id,
-                    &target_model,
-                    StatusCode::PAYMENT_REQUIRED,
-                    crate::usage::Refusal::Budget,
-                );
-                return budget_exceeded_response(budget);
-            }
-        }
-    }
-
-    // Carried to the response so a client can pace itself, which is the whole
-    // point of publishing it: without these a caller only learns a limit
-    // exists by being refused by it.
-    let mut rate_limit_status = None;
-
-    // Rate limiting (P2): one hash lookup and a short, synchronous
-    // decrement — see `crate::limiter`'s doc comment for why this stays off
-    // the I/O path the same way authorisation does. `Principal::limits ==
-    // None` (an open snapshot, or a principal with nothing configured) never
-    // even reaches `Limiter::check`; unlimited must cost nothing, not merely
-    // decide nothing.
-    if let Some(principal) = principal {
-        if let Some(limits) = &principal.limits {
-            // The proxy cannot know actual token usage until the response
-            // completes (see the design doc's P3 section), so the tokens/min
-            // dimension is charged against an estimate: the same prompt-size
-            // estimate P1's shape-matching routing rules already compute,
-            // plus the client's requested `max_tokens` if it gave one. This
-            // is honestly an estimate, not a measurement — a request that
-            // asks for less than `max_tokens` and gets it is charged for the
-            // budget it reserved, not the tokens it turned out to use.
-            let prompt_tokens = crate::routing::estimate_prompt_tokens(collected.len());
-            let token_cost = prompt_tokens
-                .saturating_add(max_tokens.unwrap_or(0))
-                .min(u32::MAX as u64) as u32;
-            match state
-                .limiter
-                .check(principal.id, limits, token_cost, std::time::Instant::now())
-            {
-                crate::limiter::Decision::Admitted(status) => rate_limit_status = status,
-                crate::limiter::Decision::Exceeded { retry_after } => {
-                    state.requests_failed.fetch_add(1, Ordering::Relaxed);
-                    state
-                        .telemetry
-                        .record_rejection(crate::telemetry::Rejection::RateLimited);
-                    record_refusal(
-                        &state,
-                        Some(principal),
-                        key_id,
-                        &target_model,
-                        StatusCode::TOO_MANY_REQUESTS,
-                        crate::usage::Refusal::RateLimit,
-                    );
-                    return rate_limited_response(retry_after);
-                }
-            }
-        }
-    }
+    // Budget, then rate limit. The status is carried to the response so a
+    // client can pace itself, which is the whole point of publishing it:
+    // without these a caller only learns a limit exists by being refused.
+    let rate_limit_status = match admit(
+        &state,
+        principal,
+        &caller,
+        &target_model,
+        collected.len(),
+        max_tokens,
+    ) {
+        Ok(status) => status,
+        Err(rejection) => return *rejection,
+    };
 
     // Response cache. After authorisation, so a hit is already authorised, and
     // after limits, so a cached answer still costs a request against the
@@ -1383,7 +1349,8 @@ where
                         let sink = needs_usage.then_some(principal).flatten().map(|p| {
                             protocol::body::UsageSink {
                                 principal_id: p.id,
-                                key_id,
+                                key_id: caller.key_id,
+                                subject: caller.subject.clone(),
                                 model: candidate_model.clone(),
                                 requested_model: (requested_model.as_str()
                                     != candidate_model.as_str())
@@ -1431,7 +1398,8 @@ where
                                     .then(protocol::anthropic::StreamUsage::default),
                                 metrics: state.telemetry.model(candidate_model),
                                 principal_id: p.id,
-                                key_id,
+                                key_id: caller.key_id,
+                                subject: caller.subject.clone(),
                                 model: candidate_model.clone(),
                                 // Only when it differs: storing the same name
                                 // twice on every row would be noise in the one
@@ -1576,7 +1544,7 @@ where
         record_refusal(
             &state,
             principal,
-            key_id,
+            &caller,
             &target_model,
             StatusCode::SERVICE_UNAVAILABLE,
             crate::usage::Refusal::NoBackend,
@@ -1597,7 +1565,7 @@ where
     record_refusal(
         &state,
         principal,
-        key_id,
+        &caller,
         &target_model,
         StatusCode::BAD_GATEWAY,
         crate::usage::Refusal::NoBackend,
@@ -1752,6 +1720,94 @@ fn rewrite_model_if_needed(
     Ok(Bytes::from(serde_json::to_vec(&value)?))
 }
 
+/// Budget and rate limits, in that order, for a request already authorised.
+///
+/// One function because two paths need it, and a second copy of "what does
+/// being over budget mean" is a copy that drifts: [`proxy_request`], and
+/// [`intercept::forward`], where the request goes to somebody else's origin
+/// but the allowance is still this deployment's to enforce.
+fn admit(
+    state: &AppState,
+    principal: Option<&Principal>,
+    caller: &CallerTag,
+    model: &str,
+    body_len: usize,
+    max_tokens: Option<u64>,
+) -> Result<Option<crate::limiter::RateLimitStatus>, Box<Response<ResBody>>> {
+    // Budget enforcement (P3): after the fact, on purpose. Consumption is
+    // only known once a response completes (see the design doc's P3
+    // section), so this compares against `tokens_used` as of the last
+    // successful snapshot rebuild — a request that pushed a principal over
+    // budget still completed; this is what refuses the *next* one. One
+    // integer comparison, no I/O, same cost shape as the rate limiter below.
+    if let Some(principal) = principal {
+        if let Some(budget) = &principal.budget {
+            if budget.exhausted() {
+                state.requests_failed.fetch_add(1, Ordering::Relaxed);
+                state
+                    .telemetry
+                    .record_rejection(crate::telemetry::Rejection::OverBudget);
+                record_refusal(
+                    state,
+                    Some(principal),
+                    caller,
+                    model,
+                    StatusCode::PAYMENT_REQUIRED,
+                    crate::usage::Refusal::Budget,
+                );
+                return Err(Box::new(budget_exceeded_response(budget)));
+            }
+        }
+    }
+
+    let mut rate_limit_status = None;
+
+    // Rate limiting (P2): one hash lookup and a short, synchronous
+    // decrement — see `crate::limiter`'s doc comment for why this stays off
+    // the I/O path the same way authorisation does. `Principal::limits ==
+    // None` (an open snapshot, or a principal with nothing configured) never
+    // even reaches `Limiter::check`; unlimited must cost nothing, not merely
+    // decide nothing.
+    if let Some(principal) = principal {
+        if let Some(limits) = &principal.limits {
+            // The proxy cannot know actual token usage until the response
+            // completes (see the design doc's P3 section), so the tokens/min
+            // dimension is charged against an estimate: the same prompt-size
+            // estimate P1's shape-matching routing rules already compute,
+            // plus the client's requested `max_tokens` if it gave one. This
+            // is honestly an estimate, not a measurement — a request that
+            // asks for less than `max_tokens` and gets it is charged for the
+            // budget it reserved, not the tokens it turned out to use.
+            let prompt_tokens = crate::routing::estimate_prompt_tokens(body_len);
+            let token_cost = prompt_tokens
+                .saturating_add(max_tokens.unwrap_or(0))
+                .min(u32::MAX as u64) as u32;
+            match state
+                .limiter
+                .check(principal.id, limits, token_cost, std::time::Instant::now())
+            {
+                crate::limiter::Decision::Admitted(status) => rate_limit_status = status,
+                crate::limiter::Decision::Exceeded { retry_after } => {
+                    state.requests_failed.fetch_add(1, Ordering::Relaxed);
+                    state
+                        .telemetry
+                        .record_rejection(crate::telemetry::Rejection::RateLimited);
+                    record_refusal(
+                        state,
+                        Some(principal),
+                        caller,
+                        model,
+                        StatusCode::TOO_MANY_REQUESTS,
+                        crate::usage::Refusal::RateLimit,
+                    );
+                    return Err(Box::new(rate_limited_response(retry_after)));
+                }
+            }
+        }
+    }
+    Ok(rate_limit_status)
+}
+
 /// Record a request the gateway refused or could not dispatch.
 ///
 /// These never reach a backend, so nothing forwards a response body and the
@@ -1771,7 +1827,7 @@ fn rewrite_model_if_needed(
 fn record_refusal(
     state: &AppState,
     principal: Option<&Principal>,
-    key_id: Option<crate::snapshot::KeyId>,
+    caller: &CallerTag,
     model: &str,
     status: StatusCode,
     refusal: crate::usage::Refusal,
@@ -1785,7 +1841,8 @@ fn record_refusal(
         // A refused request still proves the key was used: it authenticated,
         // then failed a limit. Leaving it off here would make a key that only
         // ever gets rate-limited look like one nobody has ever touched.
-        key_id,
+        key_id: caller.key_id,
+        subject: caller.subject.clone(),
         model: model.to_string(),
         prompt_tokens: 0,
         completion_tokens: 0,
@@ -1971,7 +2028,7 @@ fn finish_response(
     }
     Response::from_parts(
         parts,
-        TrackedBody::new(body, guard, tracking, timing).boxed(),
+        TrackedBody::new(body, Some(guard), tracking, timing).boxed(),
     )
 }
 
@@ -2032,6 +2089,8 @@ struct UsageTracking {
     /// Which key authenticated, so the control plane can stamp its
     /// `last_used_at` when it ingests this batch.
     key_id: Option<crate::snapshot::KeyId>,
+    /// The person or device a trusted front named.
+    subject: Option<String>,
     /// The resolved provider model name (`snapshot::ModelDef::name`), not
     /// the client-requested one — see `usage::UsageEvent::model`'s doc
     /// comment for why the data plane only ever reports the name the way the
@@ -2101,6 +2160,7 @@ impl UsageTracking {
         self.reporter.record(UsageEvent {
             principal_id: self.principal_id,
             key_id: self.key_id,
+            subject: self.subject,
             model: self.model,
             prompt_tokens: tokens.as_ref().map_or(0, |t| t.prompt_tokens),
             completion_tokens: tokens.as_ref().map_or(0, |t| t.completion_tokens),
@@ -2174,13 +2234,15 @@ pin_project! {
 impl TrackedBody {
     fn new(
         inner: UpstreamBody,
-        guard: InflightGuard,
+        // `None` for an intercepted request, which has no backend to count
+        // itself against.
+        guard: Option<InflightGuard>,
         usage_tracking: Option<UsageTracking>,
         timing: Option<crate::telemetry::RequestTiming>,
     ) -> Self {
         Self {
             inner,
-            guard: Some(guard),
+            guard,
             usage_tracking,
             timing,
         }
@@ -2266,7 +2328,7 @@ impl Body for TrackedBody {
 /// The key id is carried so usage rows can name the key, which is what lets
 /// the control plane stamp `api_keys.last_used_at` at ingest. It is `None` for
 /// an open snapshot and for a `--master-key`, neither of which has a row.
-type Authorized<'a> = (Option<&'a Principal>, Option<crate::snapshot::KeyId>);
+type Authorized<'a> = (Option<&'a Principal>, CallerTag);
 
 /// The rejection is boxed because `Response<ResBody>` is 128 bytes and
 /// `clippy::result_large_err` — denied in CI — fires once the success side is
@@ -2277,7 +2339,7 @@ fn authorize<'a>(
     snapshot: &'a Snapshot,
 ) -> Result<Authorized<'a>, Box<Response<ResBody>>> {
     if snapshot.open {
-        return Ok((None, None));
+        return Ok((None, CallerTag::default()));
     }
     let token = req
         .headers()
@@ -2293,7 +2355,13 @@ fn authorize<'a>(
         )));
     };
     match snapshot.authenticate_key(token, SystemTime::now()) {
-        Ok((p, key_id)) => Ok((Some(p), key_id)),
+        Ok((p, key_id)) => Ok((
+            Some(p),
+            CallerTag {
+                key_id,
+                subject: None,
+            },
+        )),
         Err(AuthError::Expired) => Err(Box::new(error_response(
             StatusCode::UNAUTHORIZED,
             "expired_api_key",
@@ -2305,6 +2373,169 @@ fn authorize<'a>(
             "missing or invalid bearer token",
         ))),
     }
+}
+
+/// The assertion a trusted front attached, if this deployment has one.
+///
+/// Without `--trusted-caller-secret` the header means nothing and is ignored,
+/// so a client cannot tell whether the feature exists. With it, a header that
+/// does not verify is a 401 and never a fall back to the API key beside it:
+/// the front meant to vouch for somebody and failed, and serving the request
+/// as somebody else would hide that.
+fn trusted_assertion(
+    req: &Request<Incoming>,
+    state: &AppState,
+) -> Result<Option<crate::trusted::Assertion>, Box<Response<ResBody>>> {
+    let Some(secret) = state.trusted_caller_secret.as_deref() else {
+        return Ok(None);
+    };
+    let mut values = req.headers().get_all(crate::trusted::CALLER_HEADER).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let now = chrono::Utc::now().timestamp();
+    let checked = match values.next() {
+        // A client's own beside the front's. Refusing beats choosing.
+        Some(_) => Err("sent twice"),
+        None => value
+            .to_str()
+            .map_err(|_| "malformed")
+            .and_then(|v| crate::trusted::verify(secret, v, now)),
+    };
+    checked.map(Some).map_err(|why| {
+        warn!(reason = why, "refused a trusted caller header");
+        state
+            .telemetry
+            .record_rejection(crate::telemetry::Rejection::Unauthenticated);
+        Box::new(error_response(
+            StatusCode::UNAUTHORIZED,
+            "invalid_caller",
+            "the caller assertion on this request is not valid",
+        ))
+    })
+}
+
+/// The principal an assertion names.
+///
+/// A scan by name rather than a map: a deployment has tens of principals, and
+/// only a deployment with a trusted front ever gets here. An unknown name is a
+/// refusal even on an open snapshot, because the front named a policy that is
+/// not there, and "no policy" is not a safe reading of that.
+fn vouched_principal<'a>(
+    a: &crate::trusted::Assertion,
+    snapshot: &'a Snapshot,
+) -> Result<Authorized<'a>, Box<Response<ResBody>>> {
+    match snapshot.principals.values().find(|p| p.name == a.principal) {
+        Some(p) => Ok((
+            Some(p),
+            CallerTag {
+                key_id: None,
+                subject: a.subject.clone(),
+            },
+        )),
+        None => Err(Box::new(error_response(
+            StatusCode::FORBIDDEN,
+            "unknown_principal",
+            &format!("no principal named {:?} on this gateway", a.principal),
+        ))),
+    }
+}
+
+/// Why a request body could not be read.
+struct BodyError {
+    status: StatusCode,
+    kind: &'static str,
+    message: String,
+}
+
+/// Read a request body whole, decompressing it if it arrived compressed.
+///
+/// On success the headers describe the bytes returned: `content-encoding` is
+/// gone if it was undone, and so is the length that went with it.
+async fn read_body<B>(headers: &mut HeaderMap, body: B, max: usize) -> Result<Bytes, BodyError>
+where
+    B: Body<Data = Bytes>,
+    B::Error: Into<BoxError>,
+{
+    let wire = match Limited::new(body, max).collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(e) => {
+            // A body that outgrew the cap and a client that vanished mid-upload
+            // are different failures and deserve different statuses.
+            return Err(
+                if e.downcast_ref::<http_body_util::LengthLimitError>()
+                    .is_some()
+                {
+                    body_too_large(max)
+                } else {
+                    BodyError {
+                        status: StatusCode::BAD_REQUEST,
+                        kind: "invalid_request_error",
+                        message: format!("could not read the request body: {e}"),
+                    }
+                },
+            );
+        }
+    };
+    let Some(plain) = decoded(headers, &wire, max).await? else {
+        return Ok(wire);
+    };
+    headers.remove(CONTENT_ENCODING);
+    headers.remove(CONTENT_LENGTH);
+    Ok(plain)
+}
+
+fn body_too_large(max: usize) -> BodyError {
+    BodyError {
+        status: StatusCode::PAYLOAD_TOO_LARGE,
+        kind: "payload_too_large",
+        message: format!("request body exceeds {max} bytes"),
+    }
+}
+
+/// The body decompressed, or `None` when it was not compressed.
+async fn decoded(
+    headers: &HeaderMap,
+    wire: &Bytes,
+    max: usize,
+) -> Result<Option<Bytes>, BodyError> {
+    use crate::decode::{decode, DecodeError};
+    /// Below this, decompressing takes less time than handing it to another
+    /// thread and back. Above it, it would hold up every request sharing this
+    /// one.
+    const INLINE: usize = 64 * 1024;
+
+    let mut encodings = headers.get_all(CONTENT_ENCODING).iter();
+    let Some(first) = encodings.next() else {
+        return Ok(None);
+    };
+    let encoding = match (first.to_str(), encodings.next()) {
+        (Ok(e), None) => e.to_string(),
+        _ => "unreadable".to_string(),
+    };
+    let result = if wire.len() <= INLINE {
+        decode(&encoding, wire, max)
+    } else {
+        let (wire, encoding) = (wire.clone(), encoding.clone());
+        tokio::task::spawn_blocking(move || decode(&encoding, &wire, max))
+            .await
+            .unwrap_or(Err(DecodeError::Invalid))
+    };
+    result.map(Some).map_err(|e| match e {
+        DecodeError::TooLarge => body_too_large(max),
+        DecodeError::Unsupported => BodyError {
+            status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            kind: "unsupported_encoding",
+            message: format!(
+                "content-encoding {encoding:?} is not supported; use gzip, deflate or zstd"
+            ),
+        },
+        DecodeError::Invalid => BodyError {
+            status: StatusCode::BAD_REQUEST,
+            kind: "invalid_request_error",
+            message: format!("request body is not valid {encoding}"),
+        },
+    })
 }
 
 /// Token out of an `Authorization` value, if the scheme is Bearer.
@@ -3189,8 +3420,15 @@ async fn reserve_body(
         .get(CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(1024 * 1024)
-        .min(state.max_body_bytes);
+        .unwrap_or(1024 * 1024);
+    // What is held is the decompressed body. Its size is unknown until it is
+    // read; chat JSON compresses four to eight times, so assume the top of it.
+    let bytes = if headers.contains_key(CONTENT_ENCODING) {
+        bytes.saturating_mul(8)
+    } else {
+        bytes
+    }
+    .min(state.max_body_bytes);
     let kib = bytes.div_ceil(1024).clamp(1, state.body_budget_kib);
     let want = u32::try_from(kib).unwrap_or(u32::MAX);
     match tokio::time::timeout(
@@ -3237,23 +3475,13 @@ async fn messages_request(
     req: Request<Incoming>,
     state: Arc<AppState>,
     principal: Option<&Principal>,
-    key_id: Option<crate::snapshot::KeyId>,
+    caller: CallerTag,
     snapshot: &Snapshot,
 ) -> Response<ResBody> {
     let (mut parts, body) = req.into_parts();
-    let collected = match Limited::new(body, state.max_body_bytes).collect().await {
-        Ok(c) => c.to_bytes(),
-        Err(e) => {
-            let too_large = e
-                .downcast_ref::<http_body_util::LengthLimitError>()
-                .is_some();
-            let status = if too_large {
-                StatusCode::PAYLOAD_TOO_LARGE
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            return anthropic_error(status, &format!("could not read the request body: {e}"));
-        }
+    let collected = match read_body(&mut parts.headers, body, state.max_body_bytes).await {
+        Ok(b) => b,
+        Err(e) => return anthropic_error(e.status, &e.message),
     };
     let translated = match protocol::messages::request_to_openai(&collected) {
         Ok(t) => t,
@@ -3276,7 +3504,7 @@ async fn messages_request(
         state,
         "/chat/completions".to_string(),
         principal,
-        key_id,
+        caller,
         snapshot,
         Some(collected),
     )
@@ -3363,17 +3591,10 @@ async fn to_anthropic_error(resp: Response<ResBody>) -> Response<ResBody> {
 /// [`protocol::messages::estimate_input_tokens`]): it performs no I/O, which
 /// is the rule for anything on the request path.
 async fn count_tokens(req: Request<Incoming>, state: &AppState) -> Response<ResBody> {
-    let collected = match Limited::new(req.into_body(), state.max_body_bytes)
-        .collect()
-        .await
-    {
-        Ok(c) => c.to_bytes(),
-        Err(e) => {
-            return anthropic_error(
-                StatusCode::BAD_REQUEST,
-                &format!("could not read the request body: {e}"),
-            )
-        }
+    let (mut parts, body) = req.into_parts();
+    let collected = match read_body(&mut parts.headers, body, state.max_body_bytes).await {
+        Ok(b) => b,
+        Err(e) => return anthropic_error(e.status, &e.message),
     };
     match protocol::messages::estimate_input_tokens(&collected) {
         Ok(n) => json_response(
@@ -4198,7 +4419,7 @@ mod tests {
         record_refusal(
             &state,
             None,
-            None,
+            &CallerTag::default(),
             "some-model",
             StatusCode::FORBIDDEN,
             crate::usage::Refusal::Authorisation,
@@ -4225,7 +4446,7 @@ mod tests {
         record_refusal(
             &state,
             Some(&principal),
-            None,
+            &CallerTag::default(),
             "",
             StatusCode::BAD_GATEWAY,
             crate::usage::Refusal::NoBackend,
@@ -4241,7 +4462,7 @@ mod tests {
         record_refusal(
             &state,
             Some(&principal),
-            None,
+            &CallerTag::default(),
             "some-model",
             StatusCode::BAD_GATEWAY,
             crate::usage::Refusal::NoBackend,
@@ -4334,10 +4555,19 @@ mod tests {
     }
 
     #[test]
-    fn authorization_is_not_forwarded_from_the_client() {
+    fn client_credentials_are_not_forwarded() {
         // The client's key authenticates it to the proxy; the upstream gets the
-        // backend's own key or none at all.
-        assert!(REQUEST_ONLY_STRIPPED.contains(&"authorization"));
+        // backend's own key or none at all. `tests/anthropic_frontend.rs`
+        // checks the same thing at a real upstream.
+        for name in [
+            "authorization",
+            "x-api-key",
+            "api-key",
+            "x-goog-api-key",
+            "cookie",
+        ] {
+            assert!(REQUEST_ONLY_STRIPPED.contains(&name), "{name}");
+        }
         assert!(REQUEST_ONLY_STRIPPED.contains(&"content-length"));
         assert!(REQUEST_ONLY_STRIPPED.contains(&"host"));
     }

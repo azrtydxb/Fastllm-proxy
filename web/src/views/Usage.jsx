@@ -40,6 +40,7 @@ const RANGES = [
 
 const GROUPS = [
   ["principal", "By principal"],
+  ["subject", "By person or device"],
   ["model", "By model"],
   ["frontend_model", "By frontend model"],
   ["day", "By day"],
@@ -174,9 +175,8 @@ export function Usage({ onUnauthorised }) {
         >
           {rows.length === 0 ? (
             <Empty>
-              No usage recorded for this window. Rows exist only for principals
-              whose consumption is tracked — those with a budget or a token rate
-              limit.
+              No usage recorded for this window. Every request of a known caller
+              makes a row; requests without one do not.
             </Empty>
           ) : (
             <Table cols={cols}>
@@ -278,11 +278,10 @@ export function Usage({ onUnauthorised }) {
               Folded from{" "}
               <Mono style={{ color: "var(--fg-2)" }}>usage_events</Mono>, which
               the data plane writes from the tail of each response — one parse
-              at the end of a stream, never on the request path. A row exists
-              only for principals whose consumption is tracked, because nothing
-              else parses the response body. Per-model metrics on{" "}
-              <Mono style={{ color: "var(--fg-2)" }}>/metrics</Mono> cover every
-              request; per-caller rows cover those.
+              at the end of a stream, never on the request path. Every request
+              of a known caller has a row. Per-model metrics on{" "}
+              <Mono style={{ color: "var(--fg-2)" }}>/metrics</Mono> also count
+              requests without one.
             </Muted>
           </Card>
         </Stack>

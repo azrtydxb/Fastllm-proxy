@@ -68,7 +68,7 @@ impl EngineLoad {
             self.prefix_cache_queries_total?,
             self.prefix_cache_hits_total?,
         );
-        (q > 0).then(|| h as f32 / q as f32)
+        (q > 0).then_some(h as f32 / q as f32)
     }
 }
 

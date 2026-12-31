@@ -1,0 +1,12 @@
+-- Who a request was for, when a trusted front vouched for the caller.
+--
+-- A firewall in front of the gateway knows the device or the signed-in person
+-- and maps them onto a principal, often many to one: one policy for a whole
+-- family of devices. The principal then says which policy applied and not who
+-- it was, so the name travels beside it.
+--
+-- Free text and no foreign key: the front owns these names, and they mean
+-- nothing here beyond being shown and grouped by. NULL for every caller with a
+-- key of its own. Not carried into `usage_rollup_hourly`, so a person's name is
+-- gone once the raw row passes the retention window.
+ALTER TABLE usage_events ADD COLUMN subject TEXT;

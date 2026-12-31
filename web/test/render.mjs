@@ -55,7 +55,9 @@ globalThis.console.error = dom.window.console.error;
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 const requested = new Set();
-globalThis.fetch = async (path, init = {}) => {
+globalThis.fetch = async (relative, init = {}) => {
+  // The page asks relative to itself; the fixtures are keyed by route.
+  const path = `/${relative}`;
   requested.add(`${init.method || "GET"} ${path}`);
   const body = fixtureFor(path);
   if (body === null && !path.startsWith("/login")) {
@@ -337,6 +339,36 @@ for (const [screen, expected] of SCREENS) {
       `  nav/operator: ok (${managed.length} screens managed, ${unmanaged.length} not)`,
     );
   }
+}
+
+// Inside a front's page: only the screens it asked for, and nothing that
+// belongs to the page around them.
+{
+  const box = document.createElement("div");
+  document.body.append(box);
+  const frame = createRoot(box);
+  dom.window.history.replaceState(null, "", "/?embed=usage,fleet#/keys");
+  await act(async () => {
+    frame.render(React.createElement(App));
+  });
+  await act(async () => new Promise((r) => setTimeout(r, 50)));
+  const text = box.textContent;
+  const wrong = [
+    [!text.includes("Spend by model"), "the first named screen is not shown"],
+    [!text.includes("Fleet"), "the second named screen is not offered"],
+    [text.includes("API keys"), "a screen nobody named is offered"],
+    [text.includes("exit"), "there is a log-out button"],
+    [text.includes("--role"), "the deployment banner is shown"],
+  ].filter(([failed]) => failed);
+  if (wrong.length > 0) {
+    failures++;
+    console.log(`  embed: FAILED (${wrong.map(([, why]) => why).join("; ")})`);
+  } else {
+    console.log("  embed: ok");
+  }
+  await act(async () => frame.unmount());
+  box.remove();
+  dom.window.history.replaceState(null, "", "/");
 }
 
 // The RBAC screen's other two tabs are separate render paths behind a button,

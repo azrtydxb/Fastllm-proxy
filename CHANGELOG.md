@@ -8,6 +8,36 @@ source for _why_ anything is the way it is; this file is the summary.
 
 ## Unreleased
 
+### Added
+
+- **Trusted callers.** With `--trusted-caller-secret`, a front such as a
+  firewall can vouch for a caller with a signed `x-fastllm-caller` header
+  instead of an API key. The person or device it names is recorded on the usage
+  row (new column `usage_events.subject`) and is a new grouping on the usage
+  screen.
+- **Intercepted requests.** When that header names an origin, the request goes
+  to that provider with the client's own credential, after the model list, rate
+  limit and budget are checked. See `docs/api/auth.md`.
+- **Sign-in by a trusted front.** The same secret signs people in to the admin
+  API and the UI as viewer or operator (`x-fastllm-admin`), under their own name
+  in the audit log.
+- **The UI inside another page.** It works under any path, and
+  `/?embed=usage,overview` shows only those screens, without brand or sign-in.
+- **Settings as one document.** `PUT /admin/settings` applies providers, models
+  and callers in one transaction; `GET` returns the digest of the one in force.
+- **Compressed request bodies**: gzip, deflate and zstd, which Claude Code and
+  Codex send. Previously a 400.
+
+### Security
+
+- **A client's credential no longer reaches the provider.** Only
+  `Authorization` was removed before a request went upstream, so the
+  `x-api-key` an Anthropic client sends (a gateway key, or a real Anthropic key
+  on an open gateway) was forwarded to any OpenAI-format backend that served
+  the request. `x-api-key`, `api-key`, `x-goog-api-key` and `cookie` are now
+  dropped as well. A gateway key used with an Anthropic client on an earlier
+  version should be considered seen by those providers, and rotated.
+
 ### Removed
 
 - **`FastllmSnapshotStale` alert** (`deploy/monitoring.yaml`). The snapshot age

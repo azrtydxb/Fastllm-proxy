@@ -15,7 +15,10 @@ class ApiError extends Error {
 }
 
 async function request(method, path, body) {
-  const resp = await fetch(path, {
+  // Relative to the page, not to the host: a front may serve this UI under a
+  // path of its own (`/ai-gateway/`), where `/admin` is somebody else's. The
+  // page is always at its own root, because screens live in the hash.
+  const resp = await fetch(path.replace(/^\//, ""), {
     method,
     headers: body ? { "content-type": "application/json" } : undefined,
     body: body ? JSON.stringify(body) : undefined,

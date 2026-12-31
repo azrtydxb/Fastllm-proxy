@@ -431,3 +431,18 @@ fn anthropic_stream_usage_push_body_contains_no_await_or_io_tokens() {
 
     assert_no_await_or_io_tokens(&body, "StreamUsage::push");
 }
+
+/// A trusted front's header replaces the key lookup, so it is on the same path
+/// and under the same rule: a MAC over a few hundred bytes and nothing else.
+#[test]
+fn trusted_caller_verification_contains_no_await_or_io_tokens() {
+    let _: fn(&str, &str, i64) -> Result<fastllm_proxy::trusted::Assertion, &'static str> =
+        fastllm_proxy::trusted::verify;
+    let source = include_str!("../src/trusted.rs");
+    for signature in [
+        "pub fn verify(secret: &str, value: &str, now: i64) -> Result<Assertion, &'static str> {",
+        "fn open<T: serde::de::DeserializeOwned>(secret: &str, value: &str) -> Result<T, &'static str> {",
+    ] {
+        assert_no_await_or_io_tokens(&extract_fn_body(source, signature), signature);
+    }
+}

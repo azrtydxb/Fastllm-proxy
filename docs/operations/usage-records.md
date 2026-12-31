@@ -39,6 +39,13 @@ turned away". Blending them into one error rate tells an operator to do
 neither of the two available things — raise a budget, or go and look at a GPU
 node.
 
+`subject` is the person or device a
+[trusted front](../api/auth.md#trusted-callers) named, and NULL for a caller
+with a key. `tag` is `intercepted` for a request that went to a provider on the
+caller's own account: such a row costs this deployment nothing, and has a
+`cost_micros` only if the model happens to be priced here. The rollup does not
+keep `subject`, so names disappear after the retention window.
+
 ### Retention
 
 `usage_events` takes one row per request now, so it has a policy rather than
@@ -104,10 +111,9 @@ non-streaming response, where it would be a copy of `duration_ms` rather than a
 second measurement; all four are NULL on a row written by a proxy that predates
 them. A zero would be indistinguishable from a request that answered instantly.
 
-One limit worth knowing: a usage row exists only for principals whose
-consumption is tracked — those with a budget or a token rate limit — because
-nothing else parses the response body. Per-model _metrics_ cover every request;
-per-caller _rows_ cover those.
+One limit worth knowing: a usage row exists only for a request with a known
+caller, because a row that cannot name who spent is not accounting. Per-model
+_metrics_ also count requests without one.
 
 ## Keeping prices current
 

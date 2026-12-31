@@ -179,7 +179,7 @@ pub fn spawn(
 
 /// HMAC-SHA256, hex, `sha256=` prefixed — the shape GitHub popularised and
 /// most receivers already know how to check.
-fn sign(secret: &str, body: &[u8]) -> String {
+pub(crate) fn sign(secret: &str, body: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     const BLOCK: usize = 64;
 

@@ -36,6 +36,11 @@ flowchart LR
 
     backend([vLLM / SGLang / OpenRouter<br/>/ any OpenAI-compatible])
 
+    front([trusted front<br/>e.g. a firewall])
+    front -->|"signed x-fastllm-caller"| auth
+    front -->|"…with an origin"| icpt["intercept<br/>model list · limits · usage"]
+    icpt -->|"client's own credential"| origin([the origin it was calling])
+    icpt -.reads.-> snap
     client -->|"Bearer sk-…"| auth --> route --> limit --> fwd --> backend
     aclient -->|"x-api-key"| msgs -->|"chat completion"| auth
     fwd -.->|"response translated back"| msgs
@@ -83,6 +88,31 @@ principal has a limit — an `RwLock` read plus up to two short mutex-guarded
 bucket operations. No graph walk, no I/O, no lock held across an await, no
 allocation beyond what the body already needed.
 
+## Trusted fronts and intercepted requests
+
+A front holding `--trusted-caller-secret` names the principal in a signed
+header (`src/trusted.rs`), which replaces the key lookup and nothing else: the
+request then takes the ordinary path.
+
+When the header also names an origin, the request was on its way to a provider
+and takes a path of its own (`src/proxy/intercept.rs`). It is a separate
+function because its credential rule is the opposite one: the client's key goes
+along, so there must be no routing or failover in reach of it. It shares
+`admit` (budget, then rate limit) and the usage recording with the ordinary
+path. The assertion carries the allowed models, since grants only name models
+this gateway serves.
+
+Compressed request bodies (gzip, deflate, zstd) are decompressed once, before
+anything reads them, capped at `--max-body-mb` of output (`src/decode.rs`). An
+intercepted request is forwarded in its original bytes and only a copy is
+decompressed.
+
+The same front can own the control plane's configuration. It signs its people in
+with a second header, and sends providers, models and callers as one document
+(`PUT /admin/settings`, `src/control/api/settings.rs`), which is applied in one
+transaction and published as a snapshot like any other change. Rows it made
+carry `from_settings`, so what somebody made by hand is never touched.
+
 ## The Anthropic frontend
 
 `POST /v1/messages` (`src/protocol/messages.rs`) faces the client rather than
@@ -90,7 +120,8 @@ the backend. The request is translated to a chat completion and handed to the
 same `proxy_request` every other call uses, so routing, cache affinity,
 budgets, rate limits and RBAC are not reimplemented and cannot drift; the
 answer, streamed or not, is translated back to Anthropic's shape. `x-api-key`
-is moved to `Authorization` before authentication.
+is copied to `Authorization` before authentication, and neither is sent on to
+the provider.
 
 When the routed backend itself speaks Anthropic, the translation stops at the
 frontend: `proxy_request` holds the client's original bytes and forwards those
@@ -199,7 +230,8 @@ Two decisions in that flow are load-bearing:
 Admin routes are gated by a session _and_ a per-route permission, drawn from
 the same `roles → permissions` model the inference side uses: `usage:read` for
 reads, `key:create` and `key:revoke` for key lifecycle, `config:write` for
-everything else.
+everything else. Somebody a trusted front signed in has no roles here: a
+`viewer` holds `usage:read`, an `operator` all four.
 
 Two things an operator should know rather than discover:
 

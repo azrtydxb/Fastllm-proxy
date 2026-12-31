@@ -1,0 +1,286 @@
+//! A front that embeds the gateway, end to end against a real `--role all`
+//! process and a real database: it signs its own people in, applies the whole
+//! configuration as one document, and its callers are then served by it.
+//!
+//! ```text
+//! DATABASE_URL=$(cat /tmp/dburl) cargo test --features control -- --include-ignored
+//! ```
+
+use fastllm_proxy::trusted::{assert_caller, ADMIN_HEADER, CALLER_HEADER};
+use serde_json::{json, Value};
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+const PORT: u16 = 14770;
+const ADMIN_PORT: u16 = 14771;
+const MOCK_PORT: u16 = 14772;
+const SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+struct Proc(Child);
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+fn signed_in(role: &str) -> String {
+    let who = json!({"exp": now() + 60, "user": "front-ann", "role": role});
+    assert_caller(SECRET, &who.to_string())
+}
+
+/// `(status, body)`, whatever the status.
+fn send(req: ureq::Request, body: Option<&Value>) -> (u16, Value) {
+    let result = match body {
+        Some(b) => req.send_json(b),
+        None => req.call(),
+    };
+    let resp = match result {
+        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+        Err(e) => panic!("request failed: {e}"),
+    };
+    let status = resp.status();
+    let text = resp.into_string().unwrap_or_default();
+    (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+fn admin(method: &str, path: &str, role: &str, body: Option<&Value>) -> (u16, Value) {
+    let req = ureq::request(method, &format!("http://127.0.0.1:{ADMIN_PORT}{path}"))
+        .set(ADMIN_HEADER, &signed_in(role));
+    send(req, body)
+}
+
+fn chat(principal: &str, model: &str) -> u16 {
+    let who = json!({"exp": now() + 60, "principal": principal}).to_string();
+    let req = ureq::post(&format!("http://127.0.0.1:{PORT}/v1/chat/completions"))
+        .set(CALLER_HEADER, &assert_caller(SECRET, &who));
+    let body = json!({"model": model, "messages": [{"role": "user", "content": "hi"}]});
+    send(req, Some(&body)).0
+}
+
+/// Answers any request with a completion.
+fn spawn_mock() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", MOCK_PORT)).expect("bind mock");
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                use std::io::{BufRead, Read, Write};
+                let mut r = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                let mut line = String::new();
+                while r.read_line(&mut line).unwrap_or(0) > 2 {
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap_or(0);
+                    }
+                    line.clear();
+                }
+                let _ = r.read_exact(&mut vec![0; length]);
+                let body = r#"{"object":"list","data":[{"id":"m1"},{"id":"m2"}],"choices":[{"message":{"role":"assistant","content":"hello"}}],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#;
+                let mut stream = stream;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+}
+
+fn start() -> Proc {
+    let log_path = std::env::temp_dir().join("fastllm-trusted-admin.log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let mut proc = Proc(
+        Command::new(env!("CARGO_BIN_EXE_fastllm-proxy"))
+            .args(["--role", "all", "--port", &PORT.to_string()])
+            .args(["--admin-port", &ADMIN_PORT.to_string()])
+            .env(
+                "FASTLLM_DATABASE_URL",
+                std::env::var("DATABASE_URL").expect("DATABASE_URL"),
+            )
+            .env("FASTLLM_PROXY_TOKEN", "trusted-admin-token")
+            .env("FASTLLM_ENCRYPTION_KEY", "ab".repeat(32))
+            .env("FASTLLM_SSRF_ACCEPT", "127.0.0.1")
+            .env("FASTLLM_DATABASE_MAX_CONNECTIONS", "2")
+            .env("FASTLLM_TRUSTED_CALLER_SECRET", SECRET)
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .expect("spawn"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let up = |url: String| !matches!(ureq::get(&url).call(), Err(ureq::Error::Transport(_)));
+    while !(up(format!("http://127.0.0.1:{PORT}/livez"))
+        && up(format!("http://127.0.0.1:{ADMIN_PORT}/healthz")))
+    {
+        assert!(
+            proc.0.try_wait().unwrap().is_none() && Instant::now() < deadline,
+            "did not start:\n{}",
+            std::fs::read_to_string(&log_path).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    proc
+}
+
+/// Leaves nothing behind in a shared database, also when an assertion fails.
+struct Emptied;
+
+impl Drop for Emptied {
+    fn drop(&mut self) {
+        let _ = ureq::put(&format!("http://127.0.0.1:{ADMIN_PORT}/admin/settings"))
+            .set(ADMIN_HEADER, &signed_in("operator"))
+            .send_string("{}");
+    }
+}
+
+/// One test, because the document is one per database: two running side by side
+/// would delete each other's rows.
+#[test]
+#[ignore = "requires postgres"]
+fn a_front_signs_people_in_and_owns_the_configuration() {
+    spawn_mock();
+    let _proc = start();
+    let _emptied = Emptied;
+
+    // Signing in.
+    let url = format!("http://127.0.0.1:{ADMIN_PORT}/admin/config");
+    assert_eq!(send(ureq::get(&url), None).0, 401);
+    let (status, config) = admin("GET", "/admin/config", "viewer", None);
+    assert_eq!((status, &config["you"]), (200, &json!("front-ann")));
+    assert!(
+        !config.to_string().contains(SECRET),
+        "the secret must not be readable"
+    );
+    let caller = json!({"exp": now() + 60, "principal": "front-ann"}).to_string();
+    let forged = [
+        assert_caller("ffffffffffffffffffffffffffffffff", &caller),
+        // Good for a model, not for this.
+        assert_caller(SECRET, &caller),
+    ];
+    for value in forged {
+        assert_eq!(send(ureq::get(&url).set(ADMIN_HEADER, &value), None).0, 401);
+    }
+
+    // The document.
+    let tag = format!("ta{}", now());
+    let (provider, model, kids, adults) = (
+        format!("{tag}-provider"),
+        format!("{tag}-small"),
+        format!("{tag}-kids"),
+        format!("{tag}-adults"),
+    );
+    let big = format!("{tag}-big");
+    let doc = json!({
+        "providers": [{
+            "name": provider,
+            "api_base": format!("http://127.0.0.1:{MOCK_PORT}/v1"),
+            "upstream_api_key": "sk-not-shown-again"
+        }],
+        "models": [
+            {"name": model, "targets": [{"provider": provider, "model": "m1",
+                                         "input_price_per_mtok": 1_000_000}]},
+            {"name": big, "targets": [{"provider": provider, "model": "m2"},
+                                      {"provider": provider, "model": "m1",
+                                       "input_price_per_mtok": 1_000_000}]}
+        ],
+        "callers": [
+            {"name": kids, "models": [model], "requests_per_min": 100,
+             "budget": {"window": "daily", "tokens_total": 100000}},
+            {"name": adults, "models": ["*"]}
+        ]
+    });
+    assert_eq!(
+        admin("PUT", "/admin/settings", "viewer", Some(&doc)).0,
+        403,
+        "a viewer changes nothing"
+    );
+    let (status, applied) = admin("PUT", "/admin/settings", "operator", Some(&doc));
+    assert_eq!(status, 200, "{applied}");
+    let (_, stored) = admin("GET", "/admin/settings", "viewer", None);
+    assert_eq!(stored["digest"], applied["digest"]);
+    assert!(stored["digest"].as_str().is_some_and(|d| d.len() == 64));
+
+    // Served by it, each within its own grants.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while chat(&kids, &model) != 200 {
+        assert!(Instant::now() < deadline, "the model never came up");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(chat(&kids, &big), 403);
+    assert_eq!(chat(&adults, &big), 200);
+
+    let id_of = |name: &str| {
+        let (_, all) = admin("GET", "/admin/principals", "viewer", None);
+        all.as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == name)
+            .map(|p| p["id"].clone())
+    };
+    let kids_id = id_of(&kids).expect("kids exists");
+
+    // A document that cannot be applied changes nothing.
+    let mut wrong = doc.clone();
+    wrong["callers"][0]["models"] = json!(["no-such-model"]);
+    wrong["callers"].as_array_mut().unwrap().truncate(1);
+    assert_eq!(
+        admin("PUT", "/admin/settings", "operator", Some(&wrong)).0,
+        400
+    );
+    assert!(id_of(&adults).is_some());
+
+    // Something made by hand is neither taken over nor deleted.
+    let hand = format!("{tag}-hand");
+    let (status, made) = admin(
+        "POST",
+        "/admin/principals",
+        "operator",
+        Some(&json!({"name": hand, "kind": "service_account"})),
+    );
+    assert_eq!(status, 201, "{made}");
+    let mut clash = doc.clone();
+    clash["callers"][1]["name"] = json!(hand);
+    assert_eq!(
+        admin("PUT", "/admin/settings", "operator", Some(&clash)).0,
+        409
+    );
+
+    // A smaller one: what is left keeps its id, and so its usage and budget.
+    let mut smaller = doc.clone();
+    smaller["callers"].as_array_mut().unwrap().truncate(1);
+    smaller["models"].as_array_mut().unwrap().truncate(1);
+    // Without a price, the stored one stays: it may be from the price sync.
+    smaller["models"][0]["targets"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("input_price_per_mtok");
+    let (status, _) = admin("PUT", "/admin/settings", "operator", Some(&smaller));
+    assert_eq!(status, 200);
+    let (_, backing) = admin("GET", "/admin/provider-models", "viewer", None);
+    let backing = backing.to_string();
+    assert!(
+        backing.contains("\"input_price_per_mtok\":1000000"),
+        "{backing}"
+    );
+    assert_eq!(id_of(&kids), Some(kids_id));
+    assert_eq!(id_of(&adults), None);
+    let hand_id = id_of(&hand).expect("made by hand, so still there");
+    let (_, models) = admin("GET", "/admin/frontend-models", "viewer", None);
+    assert!(models.to_string().contains(&model) && !models.to_string().contains(&big));
+
+    // Under the person's name, marked as somebody else's word for it.
+    let (_, audit) = admin("GET", "/admin/audit", "viewer", None);
+    assert!(audit.to_string().contains("front-ann (via trusted front)"));
+
+    let path = format!("/admin/principals/{}", hand_id.as_str().unwrap());
+    assert_eq!(admin("DELETE", &path, "operator", None).0, 204);
+}

@@ -28,6 +28,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use uuid::Uuid;
 
+mod settings;
+
 /// 32 bytes of OS randomness. High entropy is what makes SHA-256 the right
 /// hash for these; do not shorten it.
 pub fn generate_key() -> String {
@@ -1375,23 +1377,24 @@ async fn reach_provider(
     }
 }
 
-/// `POST /admin/providers` — add an endpoint and its credential.
-///
-/// The counterpart to `/admin/providers/register`: that one is a host saying
-/// "I am serving here" under a lease, this one is an operator saying "here is
-/// a provider I want to keep". Both end up in the same table, and the `kind`
-/// column is what keeps the sweep from expiring the second sort.
-///
-/// Before this existed a provider could only be created as a side effect of
-/// attaching a backend, which meant the credential had to be typed on a model
-/// form even though it belongs to the endpoint, and a provider with no models
-/// yet — the state you are in while deciding which of its models to register —
-/// could not be expressed at all.
-async fn post_provider(
-    State(ctx): State<Ctx>,
-    _perm: RequireConfigWrite,
-    Json(body): Json<NewProvider>,
-) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+/// A [`NewProvider`] with its catalogue entry folded in and every field checked.
+struct DescribedProvider {
+    kind: String,
+    api_base: String,
+    protocol: String,
+    auth_header: String,
+    auth_scheme: Option<String>,
+    encrypted: Option<Vec<u8>>,
+    credential_kind: String,
+    extra_headers: serde_json::Value,
+    /// The vendor's own name, when the catalogue supplied one.
+    display_name: Option<String>,
+}
+
+/// Everything about a new provider that can be decided without writing it or
+/// dialling it. Shared by `post_provider` and `PUT /admin/settings`, so a
+/// provider means the same thing whichever of the two it arrived through.
+async fn describe_provider(ctx: &Ctx, body: &NewProvider) -> Result<DescribedProvider, ApiError> {
     type CatRow = (String, String, String, Option<String>, String);
     let entry: Option<CatRow> = match body.catalogue_key.as_deref().map(str::trim) {
         Some(key) if !key.is_empty() => {
@@ -1472,7 +1475,7 @@ async fn post_provider(
         .map(str::to_string)
         .or_else(|| from_catalogue.map(|e| e.2.clone()))
         .unwrap_or_else(|| default_header.to_string());
-    let auth_scheme = match body.auth_scheme {
+    let auth_scheme = match body.auth_scheme.clone() {
         // An explicitly empty scheme means "send the raw key"; only an absent
         // one falls back.
         Some(ref s) if s.trim().is_empty() => None,
@@ -1526,9 +1529,8 @@ async fn post_provider(
             }
         }
     }
-    let encrypted = encrypt_upstream_key(&ctx, body.upstream_api_key.as_deref())?;
+    let encrypted = encrypt_upstream_key(ctx, body.upstream_api_key.as_deref())?;
 
-    let host = host_of(&api_base);
     let kind = match body.kind.as_deref().map(str::trim) {
         Some("dynamic") => {
             return Err(api_error(
@@ -1560,6 +1562,49 @@ async fn post_provider(
         _ if entry.is_some() => "cloud".to_string(),
         _ => "static".to_string(),
     };
+
+    Ok(DescribedProvider {
+        kind,
+        api_base,
+        protocol,
+        auth_header,
+        auth_scheme,
+        encrypted,
+        credential_kind,
+        extra_headers,
+        display_name: entry.map(|e| e.4),
+    })
+}
+
+/// `POST /admin/providers` — add an endpoint and its credential.
+///
+/// The counterpart to `/admin/providers/register`: that one is a host saying
+/// "I am serving here" under a lease, this one is an operator saying "here is
+/// a provider I want to keep". Both end up in the same table, and the `kind`
+/// column is what keeps the sweep from expiring the second sort.
+///
+/// Before this existed a provider could only be created as a side effect of
+/// attaching a backend, which meant the credential had to be typed on a model
+/// form even though it belongs to the endpoint, and a provider with no models
+/// yet — the state you are in while deciding which of its models to register —
+/// could not be expressed at all.
+async fn post_provider(
+    State(ctx): State<Ctx>,
+    _perm: RequireConfigWrite,
+    Json(body): Json<NewProvider>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let DescribedProvider {
+        kind,
+        api_base,
+        protocol,
+        auth_header,
+        auth_scheme,
+        encrypted,
+        credential_kind,
+        extra_headers,
+        display_name,
+    } = describe_provider(&ctx, &body).await?;
+    let host = host_of(&api_base);
 
     // `post_backend` finds an existing provider by exactly this tuple, so a
     // second row carrying it would make which one a model lands on arbitrary.
@@ -1607,8 +1652,8 @@ async fn post_provider(
         // not "openrouter.ai". The host was only ever a stand-in for a name
         // nobody had given, and for the one case where the vendor's name is
         // known, using the hostname instead is just worse.
-        _ => match entry.as_ref() {
-            Some(e) => unique_provider_name(&ctx, &e.4).await?,
+        _ => match display_name.as_ref() {
+            Some(n) => unique_provider_name(&ctx, n).await?,
             None => unique_provider_name(&ctx, &host).await?,
         },
     };
@@ -6088,6 +6133,9 @@ async fn usage_summary(
         // rows written before `model_name` existed.
         "model" => "coalesce(u.model_name, m.name)",
         "principal" => "p.name",
+        // The person or device a trusted front named, and the principal for
+        // everybody else, so the rows still add up to all traffic.
+        "subject" => "coalesce(u.subject, p.name)",
         "day" => "to_char(date_trunc('day', u.at), 'YYYY-MM-DD')",
         // What the *caller asked for*, which for a frontend model is the
         // virtual name and for anything else is the model itself. Grouping on
@@ -6098,7 +6146,9 @@ async fn usage_summary(
         other => {
             return Err(api_error(
                 StatusCode::BAD_REQUEST,
-                format!("group_by {other:?} is not one of: model, principal, day, frontend_model"),
+                format!(
+                "group_by {other:?} is not one of: model, principal, subject, day, frontend_model"
+            ),
             ))
         }
     };
@@ -6508,32 +6558,25 @@ async fn put_limits(
             ));
         }
     }
-    sqlx::query(
-        "INSERT INTO limits (principal_id, requests_per_min, tokens_per_min)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (principal_id)
-         DO UPDATE SET requests_per_min = EXCLUDED.requests_per_min,
-                        tokens_per_min = EXCLUDED.tokens_per_min,
-                        updated_at = now()",
-    )
-    .bind(principal_id)
-    .bind(body.requests_per_min)
-    .bind(body.tokens_per_min)
-    .execute(&ctx.pool)
-    .await
-    .map_err(|e| {
-        if is_foreign_key_violation(&e) {
-            api_error(
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "no principal with id {principal_id}; GET /admin/principals lists the ids \
+    sqlx::query(UPSERT_LIMITS)
+        .bind(principal_id)
+        .bind(body.requests_per_min)
+        .bind(body.tokens_per_min)
+        .execute(&ctx.pool)
+        .await
+        .map_err(|e| {
+            if is_foreign_key_violation(&e) {
+                api_error(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "no principal with id {principal_id}; GET /admin/principals lists the ids \
                      that exist"
-                ),
-            )
-        } else {
-            db_error("limit upsert", &e)
-        }
-    })?;
+                    ),
+                )
+            } else {
+                db_error("limit upsert", &e)
+            }
+        })?;
     refresh(&ctx).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -6568,6 +6611,56 @@ async fn delete_limits(
 // every snapshot rebuild, not just here).
 
 const BUDGET_WINDOWS: [&str; 3] = ["daily", "weekly", "monthly"];
+
+/// Shared with `PUT /admin/settings`, like the budget one below it.
+const UPSERT_LIMITS: &str = "INSERT INTO limits (principal_id, requests_per_min, tokens_per_min)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (principal_id)
+     DO UPDATE SET requests_per_min = EXCLUDED.requests_per_min,
+                    tokens_per_min = EXCLUDED.tokens_per_min,
+                    updated_at = now()";
+
+const UPSERT_BUDGET: &str =
+    "INSERT INTO budgets (principal_id, tokens_total, cost_total_micros, budget_window)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (principal_id)
+     DO UPDATE SET tokens_total = EXCLUDED.tokens_total,
+                    cost_total_micros = EXCLUDED.cost_total_micros,
+                    budget_window = EXCLUDED.budget_window,
+                    updated_at = now()";
+
+fn validate_budget(body: &PutBudget) -> Result<(), ApiError> {
+    if body.tokens_total.is_none() && body.cost_total_micros.is_none() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "a budget needs tokens_total, cost_total_micros, or both; one with neither \
+             limits nothing",
+        ));
+    }
+    if body.tokens_total.is_some_and(|t| t <= 0) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "tokens_total must be a positive number of tokens",
+        ));
+    }
+    if body.cost_total_micros.is_some_and(|c| c <= 0) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "cost_total_micros must be a positive amount",
+        ));
+    }
+    if !BUDGET_WINDOWS.contains(&body.window.as_str()) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "window {:?} is not one of {}",
+                body.window,
+                BUDGET_WINDOWS.join(", ")
+            ),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Serialize)]
 struct BudgetView {
@@ -6664,63 +6757,27 @@ async fn put_budget(
     Path(principal_id): Path<Uuid>,
     Json(body): Json<PutBudget>,
 ) -> Result<StatusCode, ApiError> {
-    if body.tokens_total.is_none() && body.cost_total_micros.is_none() {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "a budget needs tokens_total, cost_total_micros, or both; one with neither \
-             limits nothing",
-        ));
-    }
-    if body.tokens_total.is_some_and(|t| t <= 0) {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "tokens_total must be a positive number of tokens",
-        ));
-    }
-    if body.cost_total_micros.is_some_and(|c| c <= 0) {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "cost_total_micros must be a positive amount",
-        ));
-    }
-    if !BUDGET_WINDOWS.contains(&body.window.as_str()) {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "window {:?} is not one of {}",
-                body.window,
-                BUDGET_WINDOWS.join(", ")
-            ),
-        ));
-    }
-    sqlx::query(
-        "INSERT INTO budgets (principal_id, tokens_total, cost_total_micros, budget_window)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (principal_id)
-         DO UPDATE SET tokens_total = EXCLUDED.tokens_total,
-                        cost_total_micros = EXCLUDED.cost_total_micros,
-                        budget_window = EXCLUDED.budget_window,
-                        updated_at = now()",
-    )
-    .bind(principal_id)
-    .bind(body.tokens_total)
-    .bind(body.cost_total_micros)
-    .bind(&body.window)
-    .execute(&ctx.pool)
-    .await
-    .map_err(|e| {
-        if is_foreign_key_violation(&e) {
-            api_error(
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "no principal with id {principal_id}; GET /admin/principals lists the ids \
+    validate_budget(&body)?;
+    sqlx::query(UPSERT_BUDGET)
+        .bind(principal_id)
+        .bind(body.tokens_total)
+        .bind(body.cost_total_micros)
+        .bind(&body.window)
+        .execute(&ctx.pool)
+        .await
+        .map_err(|e| {
+            if is_foreign_key_violation(&e) {
+                api_error(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "no principal with id {principal_id}; GET /admin/principals lists the ids \
                      that exist"
-                ),
-            )
-        } else {
-            db_error("budget upsert", &e)
-        }
-    })?;
+                    ),
+                )
+            } else {
+                db_error("budget upsert", &e)
+            }
+        })?;
     refresh(&ctx).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -7354,6 +7411,7 @@ async fn post_usage(
     let mut reported_cost: Vec<Option<i64>> = Vec::with_capacity(submitted);
     let mut usage_reported: Vec<bool> = Vec::with_capacity(submitted);
     let mut refusal: Vec<Option<String>> = Vec::with_capacity(submitted);
+    let mut subjects: Vec<Option<String>> = Vec::with_capacity(submitted);
     for e in &body.events {
         principal_ids.push(e.principal_id);
         models.push(e.model.clone());
@@ -7366,6 +7424,7 @@ async fn post_usage(
         requested_model.push(e.requested_model.clone());
         backend_ids.push(e.backend_id);
         tags.push(e.tag.clone());
+        subjects.push(e.subject.clone());
         reported_cost.push(e.cost_micros.map(|c| c.min(i64::MAX as u64) as i64));
         usage_reported.push(e.usage_reported);
         // Serialised through the enum rather than formatted ad hoc, so the
@@ -7399,19 +7458,19 @@ async fn post_usage(
         "WITH input AS (
             SELECT * FROM UNNEST($1::uuid[], $2::text[], $3::bigint[], $4::bigint[], \
                 $5::timestamptz[], $6::int[], $7::int[], $8::smallint[], $9::text[], \
-                $10::bigint[], $11::boolean[], $12::text[], $13::uuid[], $14::text[])
+                $10::bigint[], $11::boolean[], $12::text[], $13::uuid[], $14::text[], $15::text[])
                 AS t(principal_id, model_name, prompt_tokens, completion_tokens, at,
                      duration_ms, ttft_ms, status, requested_model, reported_cost,
-                     usage_reported, refusal, backend_id, tag)
+                     usage_reported, refusal, backend_id, tag, subject)
          )
          INSERT INTO usage_events (principal_id, provider_model_id, model_backend_id, model_name,
                                    provider_name, prompt_tokens, completion_tokens, at,
                                    duration_ms, ttft_ms, status, requested_model, usage_reported,
-                                   refusal, tag, cost_micros)
+                                   refusal, tag, subject, cost_micros)
          SELECT i.principal_id, m.id, mb.id, i.model_name, pr.name,
                 i.prompt_tokens, i.completion_tokens, i.at,
                 i.duration_ms, i.ttft_ms, i.status, i.requested_model, i.usage_reported,
-                i.refusal, i.tag,
+                i.refusal, i.tag, i.subject,
                 -- Computed here, from the price at the time the request
                 -- happened, and stored. Deriving it on read would let a later
                 -- price change silently rewrite history; what a request cost is
@@ -7485,6 +7544,7 @@ async fn post_usage(
     .bind(&refusal)
     .bind(&backend_ids)
     .bind(&tags)
+    .bind(&subjects)
     .fetch_all(&ctx.pool)
     .await
     .map_err(|e| db_error("usage ingestion", &e))?;
@@ -7755,6 +7815,13 @@ async fn require_session(
     // authenticate as the session it has, and treating a bearer token as
     // authoritative whenever it appears turned every such request into a 401.
     let cookie = session_cookie(&headers);
+    // Before both: a front that signs somebody in means it, and falling back
+    // to a cookie left over from a direct login would act as the wrong person.
+    if let Some(front) = front_admin(&ctx, &headers)? {
+        request.extensions_mut().insert(AdminPrincipal(Uuid::nil()));
+        request.extensions_mut().insert(front);
+        return Ok(next.run(request).await);
+    }
     if let (None, Some(bearer)) = (
         &cookie,
         headers
@@ -7806,6 +7873,42 @@ async fn require_session(
         .extensions_mut()
         .insert(AdminPrincipal(principal_id));
     Ok(next.run(request).await)
+}
+
+/// Somebody a trusted front signed in, who has no row in `principals`.
+///
+/// Its [`AdminPrincipal`] is the nil id, which no row has and no role is
+/// attached to, so a check that knows nothing about fronts finds no permission
+/// rather than somebody else's.
+#[derive(Debug, Clone)]
+struct FrontAdmin(crate::trusted::AdminAssertion);
+
+/// The person a trusted front signed in, if the request says so.
+///
+/// Same rules as the caller header on the request path: ignored without a
+/// secret, and a 401 rather than a fallback when it does not verify.
+fn front_admin(ctx: &Ctx, headers: &HeaderMap) -> Result<Option<FrontAdmin>, ApiError> {
+    let Some(secret) = ctx.deployment.trusted_caller_secret.as_deref() else {
+        return Ok(None);
+    };
+    let mut values = headers.get_all(crate::trusted::ADMIN_HEADER).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let checked = match values.next() {
+        Some(_) => Err("sent twice"),
+        None => value
+            .to_str()
+            .map_err(|_| "malformed")
+            .and_then(|v| crate::trusted::verify_admin(secret, v, chrono::Utc::now().timestamp())),
+    };
+    checked.map(|a| Some(FrontAdmin(a))).map_err(|why| {
+        tracing::warn!(reason = why, "refused a trusted sign-in header");
+        api_error(
+            StatusCode::UNAUTHORIZED,
+            "the sign-in assertion on this request is not valid",
+        )
+    })
 }
 
 /// The authenticated caller of an `/admin/*` request — `require_session`'s
@@ -7916,6 +8019,18 @@ async fn check_permission(parts: &Parts, state: &Ctx, verb: &str) -> Result<(), 
             "authorisation check misconfigured; see server logs",
         ));
     };
+    if let Some(FrontAdmin(a)) = parts.extensions.get::<FrontAdmin>() {
+        // Two roles and not a role name from our own table: the front decides
+        // who is an operator, and it cannot know what is in that table.
+        return if a.role == crate::trusted::AdminRole::Operator || verb == admin_permission::READ {
+            Ok(())
+        } else {
+            Err(api_error(
+                StatusCode::FORBIDDEN,
+                format!("{:?} may look but not change anything here", a.user),
+            ))
+        };
+    }
     let allowed = principal_has_permission(&state.pool, principal_id, verb)
         .await
         .map_err(|e| db_error("checking admin permission", &e))?;
@@ -7990,7 +8105,13 @@ struct RequireProviderRegister;
 impl FromRequestParts<Ctx> for RequireProviderRegister {
     type Rejection = ApiError;
 
-    async fn from_request_parts(parts: &mut Parts, _state: &Ctx) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(parts: &mut Parts, state: &Ctx) -> Result<Self, Self::Rejection> {
+        // A viewer signed in by a front is not a credential for a host.
+        if parts.extensions.get::<FrontAdmin>().is_some() {
+            return check_permission(parts, state, admin_permission::CONFIG_WRITE)
+                .await
+                .map(|()| Self);
+        }
         if parts.extensions.get::<AdminPrincipal>().is_some() {
             return Ok(Self);
         }
@@ -8143,6 +8264,7 @@ async fn get_config(
     State(ctx): State<Ctx>,
     _perm: RequireRead,
     caller: AdminPrincipal,
+    front: Option<axum::Extension<FrontAdmin>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let unpriced: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM provider_models m WHERE NOT EXISTS ( \
@@ -8172,6 +8294,7 @@ async fn get_config(
         .fetch_optional(&ctx.pool)
         .await
         .map_err(|e| db_error("reading the calling principal", &e))?;
+    let you = front.map(|axum::Extension(FrontAdmin(a))| a.user).or(you);
 
     let d = &*ctx.deployment;
     Ok(Json(serde_json::json!({
@@ -8355,6 +8478,9 @@ async fn audit_changes(
         .get::<AdminPrincipal>()
         .copied()
         .map(|AdminPrincipal(id)| id);
+    let front = request.extensions().get::<FrontAdmin>().cloned();
+    // The nil id stands for "no row"; writing it would break the foreign key.
+    let actor = actor.filter(|id| !id.is_nil());
 
     let response = next.run(request).await;
 
@@ -8369,15 +8495,22 @@ async fn audit_changes(
     }
 
     let actor_id = actor.unwrap_or_else(Uuid::nil);
-    let actor_name: String = sqlx::query_scalar("SELECT name FROM principals WHERE id = $1")
-        .bind(actor_id)
-        .fetch_optional(&ctx.pool)
-        .await
-        .ok()
-        .flatten()
-        // A principal deleted between acting and this lookup, or a route
-        // reached without a session. The id still identifies them.
-        .unwrap_or_else(|| format!("principal:{actor_id}"));
+    let row_name = async {
+        sqlx::query_scalar("SELECT name FROM principals WHERE id = $1")
+            .bind(actor_id)
+            .fetch_optional(&ctx.pool)
+            .await
+            .ok()
+            .flatten()
+    };
+    let actor_name: String = match front {
+        // Marked, because the name is the front's and may equal one of ours.
+        Some(FrontAdmin(a)) => Some(format!("{} (via trusted front)", a.user)),
+        None => row_name.await,
+    }
+    // A principal deleted between acting and this lookup, or a route
+    // reached without a session. The id still identifies them.
+    .unwrap_or_else(|| format!("principal:{actor_id}"));
 
     if let Err(e) = sqlx::query(
         "INSERT INTO audit_events (actor_id, actor_name, action, target, detail)
@@ -8538,6 +8671,10 @@ pub struct Deployment {
     /// Shown here so an operator can see why a private address was admitted
     /// without reading the pod's env. See `security::validate_api_base`.
     pub ssrf_accept: Arc<[crate::security::Allow]>,
+    /// `--trusted-caller-secret`, which also lets its holder sign people in to
+    /// this API. Never serialised.
+    #[serde(skip)]
+    pub trusted_caller_secret: Option<String>,
 }
 
 /// Eight parameters, which clippy dislikes. Each is a distinct dependency
@@ -8753,6 +8890,10 @@ pub async fn serve(
         .route(
             "/admin/principals/{id}/budget",
             put(put_budget).delete(delete_budget),
+        )
+        .route(
+            "/admin/settings",
+            get(settings::get_settings).put(settings::put_settings),
         )
         .route("/admin/health", get(admin_health))
         // Order matters: layers run outermost-last, so `require_session` is
@@ -9253,6 +9394,7 @@ mod tests {
             )),
             deployment: Arc::new(Deployment {
                 role: "all".into(),
+                trusted_caller_secret: None,
                 version: "test".into(),
                 config_poll_seconds: 5,
                 health_report_interval_seconds: 10,
@@ -10917,6 +11059,7 @@ mod tests {
         UsageEvent {
             principal_id,
             key_id: None,
+            subject: None,
             model: model.to_string(),
             prompt_tokens: 10,
             completion_tokens: 5,
@@ -12658,6 +12801,7 @@ mod tests {
             State(ctx.clone()),
             RequireRead,
             AdminPrincipal(crate::snapshot::tid(1)),
+            None,
         )
         .await
         .unwrap()
@@ -12754,6 +12898,38 @@ mod tests {
             rows.iter().any(|r| r.key.as_deref() == Some(&model_name)),
             "a request that named a provider model still groups under it"
         );
+
+        // And by the person a trusted front named; a request without one
+        // falls back to its principal rather than vanishing.
+        let mut vouched = usage_event(principal_id, &model_name);
+        vouched.subject = Some("vgroup-tablet".into());
+        let _ = post_usage(
+            State(ctx.clone()),
+            auth_header(&ctx.proxy_token),
+            Json(UsageBatchRequest {
+                events: vec![vouched],
+            }),
+        )
+        .await
+        .unwrap();
+        let rows = usage_summary(
+            State(ctx.clone()),
+            RequireRead,
+            axum::extract::Query(UsageQuery {
+                group_by: "subject".into(),
+                since: None,
+                until: None,
+                limit: 1000,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let of = |name: &str| rows.iter().find(|r| r.key.as_deref() == Some(name));
+        assert_eq!(of("vgroup-tablet").expect("its own row").requests, 1);
+        assert!(rows.iter().any(
+            |r| r.key.as_deref().is_some_and(|k| k.starts_with("vgroup-p-")) && r.requests == 2
+        ));
         // Deliberately checked here rather than assumed: an unknown grouping
         // must be refused, not interpolated into the query text.
         assert!(usage_summary(

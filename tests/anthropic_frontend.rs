@@ -26,6 +26,10 @@ impl Drop for Proc {
 const MOCK_PORT: u16 = 14741;
 const PROXY_PORT: u16 = 14740;
 
+/// Every `name: value` the mock upstream was sent on a completion, so a test
+/// can say what must never reach a provider.
+static UPSTREAM_HEADERS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 async fn spawn_mock(port: u16) {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
@@ -40,6 +44,13 @@ async fn spawn_mock(port: u16) {
                     |req: hyper::Request<hyper::body::Incoming>| async move {
                         use http_body_util::BodyExt;
                         let path = req.uri().path().to_string();
+                        if !path.ends_with("/models") {
+                            UPSTREAM_HEADERS.lock().unwrap().extend(
+                                req.headers()
+                                    .iter()
+                                    .map(|(k, v)| format!("{k}: {}", v.to_str().unwrap_or(""))),
+                            );
+                        }
                         let body = req.into_body().collect().await.unwrap().to_bytes();
                         let text = String::from_utf8_lossy(&body).to_string();
                         let (status, ctype, out) = if path.ends_with("/models") {
@@ -163,6 +174,33 @@ async fn anthropic_clients_are_served_and_upstream_errors_carry_their_status() {
         assert_eq!(msg["content"][0]["text"], "Hello");
         assert_eq!(msg["stop_reason"], "end_turn");
         assert_eq!(msg["usage"]["input_tokens"], 4);
+
+        // Whatever a caller presents to *this* proxy stays here. The mock is an
+        // OpenAI-format backend with no key of its own, so nothing overwrites
+        // a client header on the way out: a leak shows as the value itself.
+        UPSTREAM_HEADERS.lock().unwrap().clear();
+        for path in ["/v1/messages", "/v1/chat/completions"] {
+            let (status, body) = post(
+                path,
+                r#"{"model":"chat","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+                &[
+                    ("x-api-key", "client-secret-1"),
+                    ("api-key", "client-secret-2"),
+                    ("x-goog-api-key", "client-secret-3"),
+                    ("authorization", "Bearer client-secret-4"),
+                    ("cookie", "session=client-secret-5"),
+                    ("x-harmless", "kept"),
+                ],
+            );
+            assert_eq!(status, 200, "{path}: {body}");
+        }
+        let seen = UPSTREAM_HEADERS.lock().unwrap().clone();
+        assert!(seen.iter().any(|h| h == "x-harmless: kept"), "{seen:?}");
+        let leaked: Vec<_> = seen
+            .iter()
+            .filter(|h| h.contains("client-secret"))
+            .collect();
+        assert!(leaked.is_empty(), "client credentials reached the upstream: {leaked:?}");
 
         // #30, streaming: the event sequence, in order.
         let (status, body) = post(
