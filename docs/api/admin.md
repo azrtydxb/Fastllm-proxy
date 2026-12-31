@@ -339,6 +339,9 @@ budget. Anything made by hand is left alone, and a name it already has is a 409.
 A hand-made model attached to a provider from the document loses that provider
 when the document drops it.
 
+A target without a price keeps the one that is stored, so the prices that
+`POST /admin/prices/sync` found survive the next document.
+
 `digest` is the SHA-256 of the bytes sent. `GET /admin/settings` returns the one
 in force, so after a restart the front can tell whether the database still holds
 its configuration. A change made through another route does not alter the digest;

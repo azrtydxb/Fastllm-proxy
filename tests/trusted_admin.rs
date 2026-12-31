@@ -258,8 +258,19 @@ fn a_front_signs_people_in_and_owns_the_configuration() {
     let mut smaller = doc.clone();
     smaller["callers"].as_array_mut().unwrap().truncate(1);
     smaller["models"].as_array_mut().unwrap().truncate(1);
+    // Without a price, the stored one stays: it may be from the price sync.
+    smaller["models"][0]["targets"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("input_price_per_mtok");
     let (status, _) = admin("PUT", "/admin/settings", "operator", Some(&smaller));
     assert_eq!(status, 200);
+    let (_, backing) = admin("GET", "/admin/provider-models", "viewer", None);
+    let backing = backing.to_string();
+    assert!(
+        backing.contains("\"input_price_per_mtok\":1000000"),
+        "{backing}"
+    );
     assert_eq!(id_of(&kids), Some(kids_id));
     assert_eq!(id_of(&adults), None);
     let hand_id = id_of(&hand).expect("made by hand, so still there");

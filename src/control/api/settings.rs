@@ -47,8 +47,12 @@ struct SettingsTarget {
     provider: String,
     /// What that provider calls the model.
     model: String,
+    /// Absent keeps the price that is stored, such as one from the price sync:
+    /// a front that sends no prices would otherwise undo it with every change,
+    /// and budgets in money would stop counting until the next sync.
     #[serde(default)]
     input_price_per_mtok: Option<i64>,
+    /// As above.
     #[serde(default)]
     output_price_per_mtok: Option<i64>,
     #[serde(default)]
@@ -323,8 +327,10 @@ pub(super) async fn put_settings(
                          ON CONFLICT (provider_model_id, provider_id) DO UPDATE SET \
                              upstream_model = EXCLUDED.upstream_model, \
                              default_max_tokens = EXCLUDED.default_max_tokens, \
-                             input_price_per_mtok = EXCLUDED.input_price_per_mtok, \
-                             output_price_per_mtok = EXCLUDED.output_price_per_mtok",
+                             input_price_per_mtok = COALESCE( \
+                                 EXCLUDED.input_price_per_mtok, model_backends.input_price_per_mtok), \
+                             output_price_per_mtok = COALESCE( \
+                                 EXCLUDED.output_price_per_mtok, model_backends.output_price_per_mtok)",
                     )
                     .bind(id)
                     .bind(provider)
