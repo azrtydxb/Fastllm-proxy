@@ -361,56 +361,6 @@ pub async fn register(
     .map(|id| (id, true))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::missing_from;
-
-    fn owned(xs: &[&str]) -> Vec<String> {
-        xs.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn a_provider_serving_what_is_registered_is_healthy() {
-        assert!(missing_from(&owned(&["qwen3.8-27b"]), &owned(&["qwen3.8-27b"])).is_empty());
-    }
-
-    /// The case the whole feature exists for: the host is up and answering,
-    /// and serving something else. A liveness probe calls this healthy.
-    #[test]
-    fn a_provider_serving_something_else_is_a_mismatch_not_a_failure() {
-        assert_eq!(
-            missing_from(
-                &owned(&["nvidia/Qwen3.6-35B-A3B-NVFP4"]),
-                &owned(&["qwen3.8-27b"])
-            ),
-            owned(&["nvidia/Qwen3.6-35B-A3B-NVFP4"])
-        );
-    }
-
-    /// A provider serving *more* than is registered is healthy, not drifted.
-    /// OpenRouter answers with hundreds and three are registered; treating the
-    /// extras as drift would mark every cloud provider broken.
-    #[test]
-    fn extra_models_on_a_provider_are_not_drift() {
-        assert!(missing_from(
-            &owned(&["openai/gpt-5"]),
-            &owned(&[
-                "openai/gpt-5",
-                "google/gemini-2.5-flash",
-                "anthropic/claude-sonnet-4-5"
-            ])
-        )
-        .is_empty());
-    }
-
-    /// A provider with nothing registered on it yet is healthy, not drifted —
-    /// the state every dynamic provider is in for its first sweep.
-    #[test]
-    fn a_provider_with_nothing_registered_is_healthy() {
-        assert!(missing_from(&[], &owned(&["qwen3.8-27b"])).is_empty());
-    }
-}
-
 /// Bring a dynamic provider's models in line with what it actually serves.
 ///
 /// Adds what is newly served and removes what is not, for `dynamic` providers
@@ -728,4 +678,54 @@ pub struct SweepReport {
     pub deleted: Vec<String>,
     pub models_added: usize,
     pub models_removed: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::missing_from;
+
+    fn owned(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_provider_serving_what_is_registered_is_healthy() {
+        assert!(missing_from(&owned(&["qwen3.8-27b"]), &owned(&["qwen3.8-27b"])).is_empty());
+    }
+
+    /// The case the whole feature exists for: the host is up and answering,
+    /// and serving something else. A liveness probe calls this healthy.
+    #[test]
+    fn a_provider_serving_something_else_is_a_mismatch_not_a_failure() {
+        assert_eq!(
+            missing_from(
+                &owned(&["nvidia/Qwen3.6-35B-A3B-NVFP4"]),
+                &owned(&["qwen3.8-27b"])
+            ),
+            owned(&["nvidia/Qwen3.6-35B-A3B-NVFP4"])
+        );
+    }
+
+    /// A provider serving *more* than is registered is healthy, not drifted.
+    /// OpenRouter answers with hundreds and three are registered; treating the
+    /// extras as drift would mark every cloud provider broken.
+    #[test]
+    fn extra_models_on_a_provider_are_not_drift() {
+        assert!(missing_from(
+            &owned(&["openai/gpt-5"]),
+            &owned(&[
+                "openai/gpt-5",
+                "google/gemini-2.5-flash",
+                "anthropic/claude-sonnet-4-5"
+            ])
+        )
+        .is_empty());
+    }
+
+    /// A provider with nothing registered on it yet is healthy, not drifted —
+    /// the state every dynamic provider is in for its first sweep.
+    #[test]
+    fn a_provider_with_nothing_registered_is_healthy() {
+        assert!(missing_from(&[], &owned(&["qwen3.8-27b"])).is_empty());
+    }
 }
