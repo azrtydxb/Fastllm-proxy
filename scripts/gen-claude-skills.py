@@ -81,7 +81,7 @@ DOMAINS: dict[str, list[str]] = {
     "fastllm-gateway": [
         r"^/v1/(chat|completions|embeddings|rerank|responses|moderations|audio|images|models|score|messages)"
     ],
-    "fastllm-mcp": [r"^/admin/mcp-servers", r"^/v1/mcp/"],
+    "fastllm-mcp": [r"^/admin/mcp-servers", r"^/v1/mcp(/|$)"],
     "fastllm-agents": [r"^/admin/a2a-agents", r"^/v1/agents"],
 }
 
