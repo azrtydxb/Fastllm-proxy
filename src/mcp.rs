@@ -140,6 +140,60 @@ pub fn rpc(id: u64, method: &str, params: serde_json::Value) -> serde_json::Valu
     })
 }
 
+/// Names the session in every message after `initialize`.
+pub const SESSION_HEADER: &str = "mcp-session-id";
+
+/// Protocol versions whose `tools/*` messages are the ones spoken here, the
+/// newest first.
+const VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// Opens a session with a server that insists on one.
+pub fn initialize() -> serde_json::Value {
+    rpc(
+        0,
+        "initialize",
+        serde_json::json!({
+            "protocolVersion": VERSIONS[0],
+            "capabilities": {},
+            "clientInfo": { "name": "fastllm-proxy", "version": env!("CARGO_PKG_VERSION") },
+        }),
+    )
+}
+
+/// The client's half of the handshake is not done before this.
+pub fn initialized() -> serde_json::Value {
+    serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+}
+
+/// The answer to a client's `initialize`. A client that asks for a version
+/// this does not know is told the newest one it does, and may then leave.
+pub fn describe_gateway(asked: &serde_json::Value) -> serde_json::Value {
+    let version = VERSIONS
+        .iter()
+        .find(|v| asked == **v)
+        .unwrap_or(&VERSIONS[0]);
+    serde_json::json!({
+        "protocolVersion": version,
+        "capabilities": { "tools": {} },
+        "serverInfo": { "name": "fastllm-proxy", "version": env!("CARGO_PKG_VERSION") },
+    })
+}
+
+/// The tools as an MCP client expects them. The schema is not optional there,
+/// and a client may drop the whole list over one tool without it.
+pub fn as_mcp_tools(tools: &[Tool]) -> Vec<serde_json::Value> {
+    tools
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "name": t.name,
+                "description": t.description.clone().unwrap_or_default(),
+                "inputSchema": t.input_schema.clone().unwrap_or(serde_json::json!({"type": "object"})),
+            })
+        })
+        .collect()
+}
+
 /// Pull the tool list out of a server's `tools/list` result, namespacing as it
 /// goes.
 ///

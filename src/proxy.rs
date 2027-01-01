@@ -75,6 +75,7 @@ pub const MCP_ROUTES: &[(&str, &str)] = &[
     ("GET", "/mcp/servers"),
     ("POST", "/mcp/tools/list"),
     ("POST", "/mcp/tools/call"),
+    ("POST", "/mcp"),
     ("GET", "/agents"),
 ];
 
@@ -326,6 +327,18 @@ pub async fn handle(
         }
         Some(McpRoute::ToolsCall) => {
             return Ok(mcp_tools_call(req, state, principal, &snapshot).await);
+        }
+        Some(McpRoute::Rpc) => {
+            return Ok(mcp_rpc(req, state, principal, &snapshot).await);
+        }
+        // The protocol's answer for "there is no stream to listen to and no
+        // session to end". Clients ask for both, and take a 404 for an error.
+        Some(McpRoute::NoSession) => {
+            return Ok(error_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "invalid_request_error",
+                "this MCP endpoint keeps no sessions; use POST",
+            ));
         }
         Some(McpRoute::Agents) => {
             return Ok(json_response(
@@ -2556,6 +2569,8 @@ enum McpRoute {
     Servers,
     ToolsList,
     ToolsCall,
+    Rpc,
+    NoSession,
     Agents,
 }
 
@@ -2564,6 +2579,8 @@ fn mcp_route(method: &Method, subpath: &str) -> Option<McpRoute> {
         ("GET", "/mcp/servers") => Some(McpRoute::Servers),
         ("POST", "/mcp/tools/list") => Some(McpRoute::ToolsList),
         ("POST", "/mcp/tools/call") => Some(McpRoute::ToolsCall),
+        ("POST", "/mcp") => Some(McpRoute::Rpc),
+        ("GET" | "DELETE", "/mcp") => Some(McpRoute::NoSession),
         ("GET", "/agents") => Some(McpRoute::Agents),
         _ => None,
     }
@@ -2609,15 +2626,68 @@ async fn mcp_roundtrip(
     server: &crate::snapshot::McpServerDef,
     body: serde_json::Value,
 ) -> Option<serde_json::Value> {
+    let (status, headers, bytes) =
+        mcp_send(state, server, Method::POST, Some(&body), &HeaderMap::new()).await?;
+    let reply = |headers: &HeaderMap, bytes: &[u8]| {
+        let kind = headers.get("content-type").and_then(|v| v.to_str().ok());
+        crate::mcp::parse_reply(kind, bytes)
+    };
+    // Many servers only answer inside a session. They say so with a 4xx before
+    // they do anything, so asking again cannot run a tool twice. Trying
+    // without one first keeps a server that needs none at a single request.
+    let refused_outright = matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN);
+    if !status.is_client_error() || refused_outright {
+        return reply(&headers, &bytes);
+    }
+    let hello = crate::mcp::initialize();
+    let (status, answered, hello) =
+        mcp_send(state, server, Method::POST, Some(&hello), &HeaderMap::new()).await?;
+    if !status.is_success() {
+        warn!(server = %server.name, %status, "MCP server refuses a session");
+        return reply(&headers, &bytes);
+    }
+    let mut session = HeaderMap::new();
+    if let Some(id) = answered.get(crate::mcp::SESSION_HEADER) {
+        session.insert(crate::mcp::SESSION_HEADER, id.clone());
+    }
+    let version = reply(&answered, &hello)
+        .and_then(|r| r["result"]["protocolVersion"].as_str().map(str::to_string))
+        .and_then(|v| HeaderValue::from_str(&v).ok());
+    if let Some(version) = version {
+        session.insert("mcp-protocol-version", version);
+    }
+    let ready = crate::mcp::initialized();
+    mcp_send(state, server, Method::POST, Some(&ready), &session).await?;
+    let (_, headers, bytes) = mcp_send(state, server, Method::POST, Some(&body), &session).await?;
+    // One session per call, ended again: keeping it would need shared state
+    // that every replica and every caller has to agree on.
+    if session.contains_key(crate::mcp::SESSION_HEADER) {
+        mcp_send(state, server, Method::DELETE, None, &session).await;
+    }
+    reply(&headers, &bytes)
+}
+
+/// One HTTP exchange with a tool server, read to its end.
+async fn mcp_send(
+    state: &Arc<AppState>,
+    server: &crate::snapshot::McpServerDef,
+    method: Method,
+    body: Option<&serde_json::Value>,
+    session: &HeaderMap,
+) -> Option<(StatusCode, HeaderMap, Bytes)> {
     let mut builder = Request::builder()
-        .method(Method::POST)
+        .method(method)
         .uri(&server.url)
         .header("content-type", "application/json");
     for (name, value) in crate::mcp::auth_headers(server) {
         builder = builder.header(name, value);
     }
+    for (name, value) in session {
+        builder = builder.header(name, value);
+    }
+    let bytes = body.map(|b| Bytes::from(b.to_string())).unwrap_or_default();
     let req = builder
-        .body(Full::new(Bytes::from(body.to_string())))
+        .body(Full::new(bytes))
         .expect("well-formed MCP request");
 
     let resp = match state.client.request(req).await {
@@ -2627,20 +2697,14 @@ async fn mcp_roundtrip(
             return None;
         }
     };
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let (_, body) = resp.into_parts();
-    let bytes = match Limited::new(body, state.max_body_bytes).collect().await {
-        Ok(c) => c.to_bytes(),
+    let (parts, body) = resp.into_parts();
+    match Limited::new(body, state.max_body_bytes).collect().await {
+        Ok(c) => Some((parts.status, parts.headers, c.to_bytes())),
         Err(e) => {
             warn!(server = %server.name, error = %e, "MCP reply could not be read");
-            return None;
+            None
         }
-    };
-    crate::mcp::parse_reply(content_type.as_deref(), &bytes)
+    }
 }
 
 /// `GET /v1/agents/{name}/.well-known/agent-card.json`.
@@ -2827,6 +2891,24 @@ async fn mcp_tools_list(
     principal: Option<&Principal>,
     snapshot: &Snapshot,
 ) -> Response<ResBody> {
+    let (tools, unreachable) = collect_tools(&state, principal, snapshot).await;
+    json_response(
+        StatusCode::OK,
+        serde_json::json!({
+            "object": "list",
+            "data": tools,
+            "unreachable": unreachable,
+        })
+        .to_string(),
+    )
+}
+
+/// The tools a caller can reach, and the servers that did not answer.
+async fn collect_tools(
+    state: &Arc<AppState>,
+    principal: Option<&Principal>,
+    snapshot: &Snapshot,
+) -> (Vec<crate::mcp::Tool>, Vec<String>) {
     // Sequential, and that is a deliberate limit rather than an oversight.
     // Concurrency here needs `'static` futures (a `JoinSet`) and therefore an
     // owned clone of each server definition, or a `futures` dependency this
@@ -2838,22 +2920,75 @@ async fn mcp_tools_list(
     let mut tools = Vec::new();
     let mut unreachable = Vec::new();
     for def in servers {
-        match mcp_roundtrip(&state, def, crate::mcp::Call::list(def).body).await {
+        match mcp_roundtrip(state, def, crate::mcp::Call::list(def).body).await {
             Some(body) => tools.extend(crate::mcp::tools_from_result(&def.name, &body)),
             None => unreachable.push(def.name.clone()),
         }
     }
     tools.sort_by(|a, b| a.name.cmp(&b.name));
+    (tools, unreachable)
+}
 
-    json_response(
-        StatusCode::OK,
-        serde_json::json!({
-            "object": "list",
-            "data": tools,
-            "unreachable": unreachable,
+/// Why a tool was not called.
+struct ToolError {
+    status: StatusCode,
+    message: String,
+    retry_after: Option<std::time::Duration>,
+}
+
+/// Call one tool for a caller. `size` is the request's, for the rate limit.
+/// The reply is the server's own JSON-RPC message.
+async fn invoke_tool(
+    state: &Arc<AppState>,
+    principal: Option<&Principal>,
+    snapshot: &Snapshot,
+    name: &str,
+    arguments: serde_json::Value,
+    size: usize,
+) -> Result<serde_json::Value, ToolError> {
+    // Rate limiting: apply the same limiter check that protects model
+    // completion endpoints. MCP tool calls can trigger expensive side-effectful
+    // operations upstream (file writes, HTTP calls, shell commands), so an
+    // unbounded attacker with a valid key would be free to exhaust them.
+    if let Some(principal) = principal {
+        if let Some(limits) = &principal.limits {
+            let token_cost =
+                crate::routing::estimate_prompt_tokens(size).min(u32::MAX as u64) as u32;
+            match state
+                .limiter
+                .check(principal.id, limits, token_cost, std::time::Instant::now())
+            {
+                crate::limiter::Decision::Admitted(_) => {}
+                crate::limiter::Decision::Exceeded { retry_after } => {
+                    state.requests_failed.fetch_add(1, Ordering::Relaxed);
+                    state
+                        .telemetry
+                        .record_rejection(crate::telemetry::Rejection::RateLimited);
+                    return Err(ToolError {
+                        status: StatusCode::TOO_MANY_REQUESTS,
+                        message: "rate limit exceeded".to_string(),
+                        retry_after: Some(retry_after),
+                    });
+                }
+            }
+        }
+    }
+
+    let (server, tool) = crate::mcp::route(snapshot, principal, name).map_err(|e| ToolError {
+        status: StatusCode::from_u16(e.status()).unwrap_or(StatusCode::BAD_REQUEST),
+        message: e.message(),
+        retry_after: None,
+    })?;
+    let call = crate::mcp::Call::invoke(server, &tool, arguments);
+    // 502, not 500: the failure is upstream and the client can tell those
+    // apart in a way that matters when four servers are behind one address.
+    mcp_roundtrip(state, server, call.body)
+        .await
+        .ok_or_else(|| ToolError {
+            status: StatusCode::BAD_GATEWAY,
+            message: format!("MCP server {:?} did not return a usable reply", server.name),
+            retry_after: None,
         })
-        .to_string(),
-    )
 }
 
 /// `POST /v1/mcp/tools/call`: `{"name": "<server>__<tool>", "arguments": {...}}`.
@@ -2896,57 +3031,98 @@ async fn mcp_tools_call(
         .cloned()
         .unwrap_or(serde_json::json!({}));
 
-    // Rate limiting: apply the same limiter check that protects model
-    // completion endpoints. MCP tool calls can trigger expensive side-effectful
-    // operations upstream (file writes, HTTP calls, shell commands), so an
-    // unbounded attacker with a valid key would be free to exhaust them.
-    if let Some(principal) = principal {
-        if let Some(limits) = &principal.limits {
-            let token_cost =
-                crate::routing::estimate_prompt_tokens(bytes.len()).min(u32::MAX as u64) as u32;
-            match state
-                .limiter
-                .check(principal.id, limits, token_cost, std::time::Instant::now())
-            {
-                crate::limiter::Decision::Admitted(_) => {}
-                crate::limiter::Decision::Exceeded { retry_after } => {
-                    state.requests_failed.fetch_add(1, Ordering::Relaxed);
-                    state
-                        .telemetry
-                        .record_rejection(crate::telemetry::Rejection::RateLimited);
-                    return rate_limited_response(retry_after);
-                }
-            }
+    match invoke_tool(&state, principal, snapshot, name, arguments, bytes.len()).await {
+        Ok(reply) => json_response(StatusCode::OK, reply.to_string()),
+        Err(ToolError {
+            retry_after: Some(after),
+            ..
+        }) => rate_limited_response(after),
+        Err(e) => {
+            let kind = match e.status {
+                StatusCode::BAD_GATEWAY => "upstream_error",
+                _ => "invalid_request_error",
+            };
+            error_response(e.status, kind, &e.message)
         }
     }
+}
 
-    let (server, tool) = match crate::mcp::route(snapshot, principal, name) {
-        Ok(pair) => pair,
-        Err(e) => {
+/// `POST /v1/mcp`: every reachable tool server as one MCP server.
+///
+/// The two endpoints above are for a program that hands tools to a model
+/// itself. This is for the clients that exist already and speak the protocol.
+/// It keeps no session, which the protocol allows, so any replica can answer
+/// any message.
+async fn mcp_rpc(
+    req: Request<Incoming>,
+    state: Arc<AppState>,
+    principal: Option<&Principal>,
+    snapshot: &Snapshot,
+) -> Response<ResBody> {
+    let (_, body) = req.into_parts();
+    let bytes = match Limited::new(body, state.max_body_bytes).collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(_) => {
             return error_response(
-                StatusCode::from_u16(e.status()).unwrap_or(StatusCode::BAD_REQUEST),
+                StatusCode::BAD_REQUEST,
                 "invalid_request_error",
-                &e.message(),
+                "could not read request body",
             )
         }
     };
-
-    match mcp_roundtrip(
-        &state,
-        server,
-        crate::mcp::Call::invoke(server, &tool, arguments).body,
-    )
-    .await
-    {
-        Some(reply) => json_response(StatusCode::OK, reply.to_string()),
-        // 502, not 500: the failure is upstream and the client can tell those
-        // apart in a way that matters when four servers are behind one address.
-        None => error_response(
-            StatusCode::BAD_GATEWAY,
-            "upstream_error",
-            &format!("MCP server {:?} did not return a usable reply", server.name),
-        ),
-    }
+    let Some(ask) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .filter(|m| m["method"].is_string())
+    else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "expected one JSON-RPC message with a method",
+        );
+    };
+    // A notification wants no answer.
+    let Some(id) = ask.get("id").filter(|id| !id.is_null()) else {
+        return Response::builder()
+            .status(StatusCode::ACCEPTED)
+            .body(full(Bytes::new()))
+            .expect("static response is well-formed");
+    };
+    let params = &ask["params"];
+    let mut reply = match ask["method"].as_str().unwrap_or_default() {
+        "initialize" => {
+            serde_json::json!({ "result": crate::mcp::describe_gateway(&params["protocolVersion"]) })
+        }
+        "ping" => serde_json::json!({ "result": {} }),
+        "tools/list" => {
+            let (tools, unreachable) = collect_tools(&state, principal, snapshot).await;
+            if !unreachable.is_empty() {
+                warn!(servers = ?unreachable, "their tools are missing from an MCP list");
+            }
+            serde_json::json!({ "result": { "tools": crate::mcp::as_mcp_tools(&tools) } })
+        }
+        "tools/call" => {
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or(serde_json::json!({}));
+            let name = params["name"].as_str().unwrap_or_default();
+            match invoke_tool(&state, principal, snapshot, name, arguments, bytes.len()).await {
+                Ok(reply) => reply,
+                Err(e) => serde_json::json!({ "error": {
+                    "code": if e.status == StatusCode::BAD_GATEWAY { -32603 } else { -32602 },
+                    "message": e.message,
+                }}),
+            }
+        }
+        other => serde_json::json!({ "error": {
+            "code": -32601,
+            "message": format!("this gateway has no {other:?}; it only offers tools"),
+        }}),
+    };
+    // The server answered our message, and this is an answer to the client's.
+    reply["jsonrpc"] = "2.0".into();
+    reply["id"] = id.clone();
+    json_response(StatusCode::OK, reply.to_string())
 }
 
 fn json_response(status: StatusCode, body: String) -> Response<ResBody> {

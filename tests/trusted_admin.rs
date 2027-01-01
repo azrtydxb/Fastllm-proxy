@@ -94,7 +94,12 @@ fn spawn_mock() {
                 let mut r = std::io::BufReader::new(stream.try_clone().unwrap());
                 let mut length = 0;
                 let mut line = String::new();
+                let (mut head, mut session) = (String::new(), false);
                 while r.read_line(&mut line).unwrap_or(0) > 2 {
+                    session |= line.to_ascii_lowercase().starts_with("mcp-session-id: s1");
+                    if head.is_empty() {
+                        head.clone_from(&line);
+                    }
                     if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                         length = n.trim().parse().unwrap_or(0);
                     }
@@ -103,7 +108,14 @@ fn spawn_mock() {
                 let mut asked = vec![0; length];
                 let _ = r.read_exact(&mut asked);
                 let asked: Value = serde_json::from_slice(&asked).unwrap_or_default();
-                let body = if asked["jsonrpc"].is_string() {
+                let mut status = "200 OK";
+                let body = if head.contains(" /strict ") && !session && asked["method"] != "initialize"
+                {
+                    // As the servers that want a session first do.
+                    status = "400 Bad Request";
+                    json!({"jsonrpc": "2.0", "id": null,
+                           "error": {"code": -32600, "message": "Missing session ID"}})
+                } else if asked["jsonrpc"].is_string() {
                     json!({"jsonrpc": "2.0", "id": asked["id"], "result": {
                         "tools": [{"name": "look", "description": "", "inputSchema": {"type": "object"}}],
                         "content": [{"type": "text", "text": "looked"}]
@@ -119,7 +131,7 @@ fn spawn_mock() {
                 let mut stream = stream;
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nmcp-session-id: s1\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
             });
@@ -316,8 +328,12 @@ fn a_front_signs_people_in_and_owns_the_configuration() {
         "name": tools, "url": format!("http://127.0.0.1:{MOCK_PORT}/mcp"),
         "upstream_api_key": "tool-secret"
     }]);
+    let strict = format!("{tag}-strict");
+    full["tool_servers"].as_array_mut().unwrap().push(json!({
+        "name": strict, "url": format!("http://127.0.0.1:{MOCK_PORT}/strict")
+    }));
     full["classes"] = json!([{"name": class, "examples": ["write a letter"]}]);
-    full["callers"][1]["tool_servers"] = json!([tools]);
+    full["callers"][1]["tool_servers"] = json!([tools, strict]);
     let target = |m: &str| json!({"provider": provider, "model": m});
     full["models"][0]["targets"][0] = target("m1");
     full["models"][1]["targets"] = json!([target("m2"), target("m1")]);
@@ -357,6 +373,50 @@ fn a_front_signs_people_in_and_owns_the_configuration() {
     assert_eq!(status, 200, "{said}");
     assert!(said.to_string().contains("looked"), "{said}");
     assert_eq!(gateway(&kids, "/v1/mcp/tools/call", None, &call).0, 404);
+
+    // One that wants a session first, and a client that speaks the protocol.
+    let rpc = |who: &str, method: &str, params: Value| {
+        let ask = json!({"jsonrpc": "2.0", "id": "a", "method": method, "params": params});
+        let (status, said) = gateway(who, "/v1/mcp", None, &ask);
+        assert_eq!((status, &said["id"]), (200, &json!("a")), "{said}");
+        said
+    };
+    let hello = rpc(
+        &adults,
+        "initialize",
+        json!({"protocolVersion": "2025-03-26"}),
+    );
+    assert_eq!(hello["result"]["protocolVersion"], "2025-03-26");
+    let ready = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    assert_eq!(gateway(&adults, "/v1/mcp", None, &ready).0, 202);
+    let listed = rpc(&adults, "tools/list", json!({}));
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(names, [format!("{strict}__look"), format!("{tools}__look")]);
+    let said = rpc(
+        &adults,
+        "tools/call",
+        json!({"name": format!("{strict}__look")}),
+    );
+    assert_eq!(said["result"]["content"][0]["text"], "looked", "{said}");
+    assert_eq!(
+        rpc(&kids, "tools/list", json!({}))["result"]["tools"],
+        json!([])
+    );
+    let said = rpc(
+        &kids,
+        "tools/call",
+        json!({"name": format!("{tools}__look")}),
+    );
+    assert_eq!(said["error"]["code"], -32602);
+    assert_eq!(
+        rpc(&kids, "prompts/list", json!({}))["error"]["code"],
+        -32601
+    );
 
     // Again, because these are made anew each time.
     let (status, again) = admin("PUT", "/admin/settings", "operator", Some(&full));

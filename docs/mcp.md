@@ -38,7 +38,25 @@ curl -sk -b /tmp/ck -X POST https://control:4001/admin/mcp-servers \
 principal holding `mcp:invoke` on `mcp/<name>` or `mcp/*` — see
 [access](#access) below.
 
-## Calling it
+## Connecting an MCP client
+
+A program that speaks MCP needs one address, and sees the tools of every
+server its key may reach:
+
+```bash
+claude mcp add --transport http fastllm http://gateway:4000/v1/mcp \
+  --header "authorization: Bearer sk-..."
+```
+
+It is MCP's streamable HTTP without sessions, so any replica can answer. It
+offers tools only.
+
+Towards the servers, a call is tried without a session first. A server that
+refuses that with a 4xx gets the whole handshake, for this one call, and the
+session is ended again. State that a server keeps per session, such as an open
+browser page, therefore does not last from one call to the next.
+
+## Calling it yourself
 
 Three endpoints on the gateway (`:4000`), authenticated with an ordinary
 `sk-…` key:
