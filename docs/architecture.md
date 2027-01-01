@@ -108,7 +108,8 @@ intercepted request is forwarded in its original bytes and only a copy is
 decompressed.
 
 The same front can own the control plane's configuration. It signs its people in
-with a second header, and sends providers, models and callers as one document
+with a second header, and sends providers, models with their rules, prompt classes, tool
+servers and callers as one document
 (`PUT /admin/settings`, `src/control/api/settings.rs`), which is applied in one
 transaction and published as a snapshot like any other change. Rows it made
 carry `from_settings`, so what somebody made by hand is never touched.

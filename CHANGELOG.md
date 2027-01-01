@@ -25,6 +25,8 @@ source for _why_ anything is the way it is; this file is the summary.
   `/?embed=usage,overview` shows only those screens, without brand or sign-in.
 - **Settings as one document.** `PUT /admin/settings` applies providers, models
   and callers in one transaction; `GET` returns the digest of the one in force.
+  It also takes routing rules, shared out requests, prompt classes and tool
+  servers, and which callers may use those.
 - **Compressed request bodies**: gzip, deflate and zstd, which Claude Code and
   Codex send. Previously a 400.
 

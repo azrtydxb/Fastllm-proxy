@@ -58,15 +58,33 @@ fn admin(method: &str, path: &str, role: &str, body: Option<&Value>) -> (u16, Va
     send(req, body)
 }
 
-fn chat(principal: &str, model: &str) -> u16 {
+fn gateway(
+    principal: &str,
+    path: &str,
+    header: Option<(&str, &str)>,
+    body: &Value,
+) -> (u16, Value) {
     let who = json!({"exp": now() + 60, "principal": principal}).to_string();
-    let req = ureq::post(&format!("http://127.0.0.1:{PORT}/v1/chat/completions"))
+    let mut req = ureq::post(&format!("http://127.0.0.1:{PORT}{path}"))
         .set(CALLER_HEADER, &assert_caller(SECRET, &who));
-    let body = json!({"model": model, "messages": [{"role": "user", "content": "hi"}]});
-    send(req, Some(&body)).0
+    if let Some((name, value)) = header {
+        req = req.set(name, value);
+    }
+    send(req, Some(body))
 }
 
-/// Answers any request with a completion.
+/// The status, and the model that the backend was asked for.
+fn ask(principal: &str, model: &str, header: Option<(&str, &str)>) -> (u16, Value) {
+    let body = json!({"model": model, "messages": [{"role": "user", "content": "hi"}]});
+    let (status, answer) = gateway(principal, "/v1/chat/completions", header, &body);
+    (status, answer["choices"][0]["message"]["content"].clone())
+}
+
+fn chat(principal: &str, model: &str) -> u16 {
+    ask(principal, model, None).0
+}
+
+/// A model that answers with its own name, and a tool server with one tool.
 fn spawn_mock() {
     let listener = std::net::TcpListener::bind(("127.0.0.1", MOCK_PORT)).expect("bind mock");
     std::thread::spawn(move || {
@@ -82,8 +100,22 @@ fn spawn_mock() {
                     }
                     line.clear();
                 }
-                let _ = r.read_exact(&mut vec![0; length]);
-                let body = r#"{"object":"list","data":[{"id":"m1"},{"id":"m2"}],"choices":[{"message":{"role":"assistant","content":"hello"}}],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#;
+                let mut asked = vec![0; length];
+                let _ = r.read_exact(&mut asked);
+                let asked: Value = serde_json::from_slice(&asked).unwrap_or_default();
+                let body = if asked["jsonrpc"].is_string() {
+                    json!({"jsonrpc": "2.0", "id": asked["id"], "result": {
+                        "tools": [{"name": "look", "description": "", "inputSchema": {"type": "object"}}],
+                        "content": [{"type": "text", "text": "looked"}]
+                    }})
+                } else {
+                    json!({
+                        "object": "list", "data": [{"id": "m1"}, {"id": "m2"}],
+                        "choices": [{"message": {"role": "assistant", "content": asked["model"]}}],
+                        "usage": {"prompt_tokens": 4, "completion_tokens": 2}
+                    })
+                }
+                .to_string();
                 let mut stream = stream;
                 let _ = write!(
                     stream,
@@ -276,6 +308,88 @@ fn a_front_signs_people_in_and_owns_the_configuration() {
     let hand_id = id_of(&hand).expect("made by hand, so still there");
     let (_, models) = admin("GET", "/admin/frontend-models", "viewer", None);
     assert!(models.to_string().contains(&model) && !models.to_string().contains(&big));
+
+    // Rules, shared out requests, tool servers and classes.
+    let (tools, class) = (format!("{tag}-tools"), format!("{tag}-letters"));
+    let mut full = doc.clone();
+    full["tool_servers"] = json!([{
+        "name": tools, "url": format!("http://127.0.0.1:{MOCK_PORT}/mcp"),
+        "upstream_api_key": "tool-secret"
+    }]);
+    full["classes"] = json!([{"name": class, "examples": ["write a letter"]}]);
+    full["callers"][1]["tool_servers"] = json!([tools]);
+    let target = |m: &str| json!({"provider": provider, "model": m});
+    full["models"][0]["targets"][0] = target("m1");
+    full["models"][1]["targets"] = json!([target("m2"), target("m1")]);
+    full["models"][1]["balance"] = json!("weighted");
+    full["models"][0]["rules"] = json!([
+        {"callers": [kids], "when": {"headers": {"x-test": "no"}},
+         "deny": {"status": 451, "message": "Not for kids"}},
+        {"when": {"headers": {"x-test": "no"}}, "targets": [target("m2")], "tag": "other"},
+        {"when": {"class": class}, "targets": [target("m2")]}
+    ]);
+    let (status, applied) = admin("PUT", "/admin/settings", "operator", Some(&full));
+    assert_eq!(status, 200, "{applied}");
+    // This gateway was started without a model for it.
+    assert_eq!(applied["warnings"].as_array().map(Vec::len), Some(1));
+
+    let no = Some(("x-test", "no"));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while ask(&kids, &model, no).0 != 451 {
+        assert!(Instant::now() < deadline, "the rule never came into force");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(ask(&kids, &model, None), (200, json!("m1")));
+    assert_eq!(ask(&adults, &model, no), (200, json!("m2")));
+    // Different conversations, because each one stays with its target.
+    let answered: std::collections::BTreeSet<String> = (0..60)
+        .map(|n| {
+            let hi = json!([{"role": "user", "content": format!("conversation {n}")}]);
+            let body = json!({"model": big, "messages": hi});
+            let (_, answer) = gateway(&adults, "/v1/chat/completions", None, &body);
+            answer["choices"][0]["message"]["content"].to_string()
+        })
+        .collect();
+    assert_eq!(answered.len(), 2, "both share the requests: {answered:?}");
+
+    let call = json!({"name": format!("{tools}__look"), "arguments": {}});
+    let (status, said) = gateway(&adults, "/v1/mcp/tools/call", None, &call);
+    assert_eq!(status, 200, "{said}");
+    assert!(said.to_string().contains("looked"), "{said}");
+    assert_eq!(gateway(&kids, "/v1/mcp/tools/call", None, &call).0, 404);
+
+    // Again, because these are made anew each time.
+    let (status, again) = admin("PUT", "/admin/settings", "operator", Some(&full));
+    assert_eq!((status, &again["digest"]), (200, &applied["digest"]));
+
+    // Each of these would be stored and then not do what it says.
+    let refused = [
+        ("/models/0/rules/0/when", json!({"min_promt_tokens": 5})),
+        ("/models/0/rules/0/when", json!({"roles": ["admin"]})),
+        ("/models/0/rules/0/callers", json!(["nobody"])),
+        ("/models/0/rules/2/when", json!({"class": "nothing"})),
+        ("/models/0/rules/1/targets", json!([])),
+        ("/models/0/rules/0/deny", json!({"status": 200})),
+        ("/models/1/balance", json!("no-such-policy")),
+        ("/callers/1/tool_servers", json!(["nothing"])),
+        ("/classes/0/examples", json!([])),
+        ("/tool_servers/0/url", json!("file:///etc/passwd")),
+    ];
+    for (at, value) in refused {
+        let mut wrong = full.clone();
+        *wrong.pointer_mut(at).expect(at) = value;
+        let (status, why) = admin("PUT", "/admin/settings", "operator", Some(&wrong));
+        assert_eq!(status, 400, "{at}: {why}");
+    }
+
+    // Without them, they are gone.
+    let (status, _) = admin("PUT", "/admin/settings", "operator", Some(&smaller));
+    assert_eq!(status, 200);
+    for path in ["mcp-servers", "prompt-classes", "model-pools"] {
+        let (status, left) = admin("GET", &format!("/admin/{path}"), "viewer", None);
+        assert_eq!(status, 200, "{path}");
+        assert!(!left.to_string().contains(&tag), "{path}: {left}");
+    }
 
     // Under the person's name, marked as somebody else's word for it.
     let (_, audit) = admin("GET", "/admin/audit", "viewer", None);
