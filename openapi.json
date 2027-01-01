@@ -2349,7 +2349,7 @@
       },
       "put": {
         "summary": "Make the configuration one document",
-        "description": "Providers, models and callers, applied in one transaction. Deletes what an earlier document made and this one leaves out; never touches anything made by hand.",
+        "description": "Providers, models with their routing rules, prompt classes, tool servers and callers, applied in one transaction. The answer has the digest, and warnings about what is stored but cannot work here. Deletes what an earlier document made and this one leaves out; never touches anything made by hand.",
         "operationId": "put_admin_settings",
         "tags": ["admin"],
         "responses": {
@@ -3209,6 +3209,33 @@
             "description": "No backend in the chain could be reached"
           }
         }
+      }
+    },
+    "/v1/mcp": {
+      "post": {
+        "summary": "Every reachable tool server as one MCP server, for clients that speak the protocol",
+        "description": "Streamable HTTP without sessions: one JSON-RPC message each, `initialize`, `ping`, `tools/list` or `tools/call`. GET and DELETE answer 405, as the protocol asks of a server without streams.",
+        "operationId": "post_v1_mcp",
+        "tags": ["mcp"],
+        "responses": {
+          "200": {
+            "description": "The JSON-RPC answer, also when it is an error"
+          },
+          "202": {
+            "description": "A notification, which has no answer"
+          },
+          "400": {
+            "description": "Not one JSON-RPC message"
+          },
+          "401": {
+            "description": "Missing or unknown API key"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
       }
     },
     "/v1/mcp/servers": {

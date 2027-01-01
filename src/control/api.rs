@@ -2660,12 +2660,17 @@ async fn list_mcp_servers(
     Ok(Json(serde_json::json!({ "data": data })))
 }
 
-/// `POST /admin/mcp-servers`.
-async fn post_mcp_server(
-    State(ctx): State<Ctx>,
-    _perm: RequireConfigWrite,
-    Json(body): Json<NewMcpServer>,
-) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+/// What `NewMcpServer` comes down to in the database.
+struct DescribedMcpServer {
+    transport: String,
+    auth_scheme: Option<String>,
+    encrypted: Option<Vec<u8>>,
+}
+
+/// Check an MCP server and encrypt its credential, without dialling it. Shared
+/// by `post_mcp_server` and `PUT /admin/settings`, so neither accepts a URL
+/// the other refuses.
+fn describe_mcp_server(ctx: &Ctx, body: &NewMcpServer) -> Result<DescribedMcpServer, ApiError> {
     // Checked here as well as by the column constraint, so the operator gets a
     // sentence instead of a Postgres error: the name is a path segment and a
     // tool-name namespace, and both constrain it.
@@ -2688,7 +2693,7 @@ async fn post_mcp_server(
             format!("MCP server URL: {e}"),
         ));
     }
-    let transport = body.transport.unwrap_or_else(|| "http".to_string());
+    let transport = body.transport.clone().unwrap_or_else(|| "http".to_string());
     if transport != "http" && transport != "sse" {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -2706,10 +2711,29 @@ async fn post_mcp_server(
             tracing::error!(error = %e, "encrypting an MCP server credential failed");
             api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "could not encrypt upstream_api_key; the server was not created",
+                "could not encrypt upstream_api_key; nothing was changed",
             )
         })?;
+    Ok(DescribedMcpServer {
+        transport,
+        // Absent is `Bearer`; an explicit empty string is NULL, meaning send
+        // the credential raw. Same three states as a model backend.
+        auth_scheme: match body.auth_scheme.as_deref() {
+            None => Some("Bearer".to_string()),
+            Some("") => None,
+            Some(scheme) => Some(scheme.to_string()),
+        },
+        encrypted,
+    })
+}
 
+/// `POST /admin/mcp-servers`.
+async fn post_mcp_server(
+    State(ctx): State<Ctx>,
+    _perm: RequireConfigWrite,
+    Json(body): Json<NewMcpServer>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let d = describe_mcp_server(&ctx, &body)?;
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO mcp_servers
            (name, url, transport, description, auth_header, auth_scheme, upstream_api_key, enabled)
@@ -2717,17 +2741,11 @@ async fn post_mcp_server(
     )
     .bind(&body.name)
     .bind(&body.url)
-    .bind(&transport)
+    .bind(&d.transport)
     .bind(&body.description)
     .bind(body.auth_header.as_deref().unwrap_or("authorization"))
-    // Absent is `Bearer`; an explicit empty string is NULL, meaning send the
-    // credential raw. Same three states as a model backend.
-    .bind(match body.auth_scheme.as_deref() {
-        None => Some("Bearer"),
-        Some("") => None,
-        Some(scheme) => Some(scheme),
-    })
-    .bind(encrypted)
+    .bind(&d.auth_scheme)
+    .bind(&d.encrypted)
     .bind(body.enabled.unwrap_or(true))
     .fetch_one(&ctx.pool)
     .await
@@ -13111,19 +13129,10 @@ struct NewPromptClass {
     examples: Vec<String>,
 }
 
-async fn post_prompt_class(
-    State(ctx): State<Ctx>,
-    _perm: RequireConfigWrite,
-    Json(body): Json<NewPromptClass>,
-) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let name = body.name.trim().to_string();
-    if name.is_empty() {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "name must not be empty".to_string(),
-        ));
-    }
-    let tier = body.tier.unwrap_or_else(|| "fast".into());
+/// The tier of a class, once everything about it that can be checked alone is.
+/// Shared with `PUT /admin/settings`.
+fn validated_class(body: &NewPromptClass) -> Result<String, ApiError> {
+    let tier = body.tier.clone().unwrap_or_else(|| "fast".into());
     if tier != "fast" && tier != "refined" {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -13147,6 +13156,22 @@ async fn post_prompt_class(
                 .to_string(),
         ));
     }
+    Ok(tier)
+}
+
+async fn post_prompt_class(
+    State(ctx): State<Ctx>,
+    _perm: RequireConfigWrite,
+    Json(body): Json<NewPromptClass>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let name = body.name.trim().to_string();
+    if name.is_empty() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "name must not be empty".to_string(),
+        ));
+    }
+    let tier = validated_class(&body)?;
 
     let mut tx = ctx
         .pool

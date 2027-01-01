@@ -24,6 +24,7 @@ curl -sk -b /tmp/ck https://192.168.10.129:4001/admin/...
 | `POST` | `/admin/mcp-servers` | Register an MCP server | `name`, `url`, `transport`*, `description`*, `auth_header`*, `auth_scheme`*, `upstream_api_key`*, `enabled`* |
 | `PATCH` | `/admin/mcp-servers/{id}` | Update an MCP server. An absent upstream_api_key leaves the stored credential alone; "" clears it | `name`*, `url`*, `description`*, `enabled`*, `upstream_api_key`* |
 | `DELETE` | `/admin/mcp-servers/{id}` | Delete an MCP server | — |
+| `POST` | `/v1/mcp` | Every reachable tool server as one MCP server, for clients that speak the protocol | — |
 | `GET` | `/v1/mcp/servers` | MCP servers this key may invoke | — |
 | `POST` | `/v1/mcp/tools/call` | Invoke one namespaced tool. {"name": "<server>__<tool>", "arguments": {}} | — |
 | `POST` | `/v1/mcp/tools/list` | Every tool across every server this key may invoke, namespaced <server>__<tool>. `unreachable` names servers that did not answer, so a missing tool is diagnosable | — |

@@ -328,6 +328,11 @@ its own. It sends all of it, and the control plane works out the difference:
   credential is not tried first, so this also works while the internet is down.
 - A model's `targets` are tried in order. Prices are per target, in
   micro-units per million tokens.
+- `balance` shares a model's requests out among its `targets` instead:
+  `weighted`, by their `weight` (100 if absent), or the policy of a
+  model pool (`POST /admin/model-pools`). A conversation stays with its target, and the other
+  targets still stand in for one that fails.
+- `rules`, `classes` and `tool_servers` are [below](#rules-classes-and-tool-servers).
 - A caller is a principal to name in a [trusted caller](auth.md#trusted-callers)
   header. `models` are names from the document, or end in `*`. Leaving out a
   limit or the budget means none.
@@ -341,6 +346,52 @@ when the document drops it.
 
 A target without a price keeps the one that is stored, so the prices that
 `POST /admin/prices/sync` found survive the next document.
+
+### Rules, classes and tool servers
+
+```json
+{
+  "classes": [
+    { "name": "code", "examples": ["fix this function", "why does it panic"] }
+  ],
+  "tool_servers": [{ "name": "tickets", "url": "https://tickets.example/mcp" }],
+  "models": [
+    {
+      "name": "assistant",
+      "targets": [{ "provider": "anthropic", "model": "claude-haiku-5-5" }],
+      "rules": [
+        {
+          "callers": ["kids"],
+          "when": { "after": "21:00", "before": "07:00" },
+          "deny": { "status": 403, "message": "Good night" }
+        },
+        {
+          "when": { "class": "code" },
+          "targets": [{ "provider": "anthropic", "model": "claude-opus-5-6" }],
+          "tag": "code"
+        }
+      ]
+    }
+  ],
+  "callers": [
+    { "name": "kids", "models": ["assistant"], "tool_servers": ["tickets"] }
+  ]
+}
+```
+
+- `rules` are tried in order, and the first one that matches decides. It has
+  `targets` (and `balance`) or a `deny`. `when` takes the conditions of a
+  routing rule (`POST /admin/frontend-models/{id}/rules`), except `principals` and `roles`: name callers
+  of the document in `callers` instead. An unknown condition is a 400, because
+  ignoring it would make the rule match more than was meant. There is no `jump`.
+- `classes` take the fields of `POST /admin/prompt-classes`, and need examples.
+  They only match on a gateway that runs a [classifier](../classifier.md). On one
+  that does not, the document is applied and the answer's `warnings` says so.
+- `tool_servers` take the fields of `POST /admin/mcp-servers`. A caller reaches
+  only those it names, or all with `*`.
+
+Rules, classes, tool servers and the pools behind `balance`
+(`settings:<model>`) are made again by each document, so their ids change.
 
 `digest` is the SHA-256 of the bytes sent. `GET /admin/settings` returns the one
 in force, so after a restart the front can tell whether the database still holds

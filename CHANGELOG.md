@@ -25,6 +25,13 @@ source for _why_ anything is the way it is; this file is the summary.
   `/?embed=usage,overview` shows only those screens, without brand or sign-in.
 - **Settings as one document.** `PUT /admin/settings` applies providers, models
   and callers in one transaction; `GET` returns the digest of the one in force.
+  It also takes routing rules, shared out requests, prompt classes and tool
+  servers, and which callers may use those.
+- **MCP clients can connect to the gateway.** `POST /v1/mcp` offers the tools of
+  every server a key may reach as one MCP server. Until now a client had to call
+  two endpoints of our own.
+- **Tool servers that insist on a session work.** They refused every call,
+  because the gateway never sent `initialize`.
 - **Compressed request bodies**: gzip, deflate and zstd, which Claude Code and
   Codex send. Previously a 400.
 
